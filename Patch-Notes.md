@@ -7,6 +7,21 @@ for users of that version; the commit history has the implementation detail.
 
 ---
 
+## 1.4.2 — 2026-11-21
+
+A small correctness fix. No new settings and no schema changes.
+
+### Correctness
+
+**Recovery notifications no longer fire during an ongoing outage.** The
+recovery check already compared the current result against the pre-poll
+snapshot, but it did not require the new verdict to be fully green. A successful
+poll during an outage could therefore announce "All N servers are back online"
+before the fleet had actually recovered. The notification now requires the new
+status to be `green`.
+
+---
+
 ## 1.4.1 — 2026-10-02
 
 A repository-layout release. No plugin code changed and no setting moved,

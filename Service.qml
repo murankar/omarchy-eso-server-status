@@ -120,6 +120,10 @@ Item {
   // apply() has already put the *new* verdict in `status` -- reading that
   // instead compared the answer with itself, which announced recovery on the
   // way down and stayed quiet on the way up.
+  //
+  // This is only half the recovery test: settle() also requires the new verdict
+  // to be green. Without that, every successful poll during an ongoing outage
+  // would announce a recovery that has not happened, once per poll.
   readonly property bool wasDown: everReported
     && statusBeforePoll !== "" && statusBeforePoll !== "green"
 
@@ -229,7 +233,7 @@ Item {
       failed = false
       overdue = false
       lastGoodAt = Date.now() / 1000
-      if (root.wasDown && setting("notifyRecovery", true)) announceRecovery()
+      if (root.wasDown && root.status === "green" && setting("notifyRecovery", true)) announceRecovery()
       everReported = true
     } else {
       failures++

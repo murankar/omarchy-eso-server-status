@@ -15,6 +15,9 @@ Upgrading? See [Patch Notes](Patch-Notes.md) for what changed in each version.
 
 ## Latest changes
 
+**v1.4.2** (correctness fix)
+- Fixed recovery notifications so they only fire when the fleet is actually back to green, not on every successful poll during an ongoing outage.
+
 **v1.4.1** (repository-layout release, no plugin behavior changes)
 - Working notes moved into tracked `specs/` documentation; plugin code unchanged from v1.4.0.
 
