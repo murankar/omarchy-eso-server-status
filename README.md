@@ -13,6 +13,21 @@ according to the health of the Elder Scrolls Online server fleet.
 
 Upgrading? See [Patch Notes](Patch-Notes.md) for what changed in each version.
 
+## Latest changes
+
+**v1.4.1** (repository-layout release, no plugin behavior changes)
+- Working notes moved into tracked `specs/` documentation; plugin code unchanged from v1.4.0.
+
+**v1.4.0** (security/correctness release)
+- Render remote server names as plain text and sanitize displayed names, preventing rich-text fetches from untrusted payloads.
+- Bound response size before parsing (`curl --max-filesize`, pre-parse body guard) and reject implausibly large server fleets.
+- Fixed recovery notifications so they fire on actual recovery, not on outage transition.
+- Prevented wedged polling when a fetch never reports; stale readings age out correctly.
+- Reduced `shell.json` churn by coalescing numeric setting commits; improved mute lookup performance.
+- Shell/panel integration hardening: panel-switch keys, `ipcTarget` summon/hide/toggle, safer foreground color usage, `curl -q` to ignore `~/.curlrc`, and stricter payload shape validation.
+
+For full details, see [Patch Notes](Patch-Notes.md).
+
 ## Screenshots
 
 ![The per-server panel, opened by left-clicking the bar entry](preview.png)
