@@ -1,8 +1,8 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons as Commons
-import qs.Ui as Ui
+import qs.Commons
+import qs.Ui
 import "Theme.js" as Theme
 import "Servers.js" as Servers
 
