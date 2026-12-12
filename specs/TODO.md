@@ -216,33 +216,52 @@ findings were serious enough to fix before anything else.
 The four trivial ones first — a marketplace reviewer notices these before any of
 the rest.
 
-- [ ] **LOW-1 — `bar.barForeground` instead of `barForeground`, 23 places.**
-      **18 `TypeError`s per panel construction, measured.** One `sed`. Stock
-      panels have zero occurrences; `clock/Panel.qml:79-80` guards it explicitly.
-- [ ] **LOW-2 — `switchPanel` never overridden.** Panel-switch keys do nothing.
+- [x] **LOW-1 — `bar.barForeground` instead of `barForeground`, 23 places.**
+      Panel.qml portion resolved in 1.4.0 (all occurrences replaced with
+      `barForeground`). BarWidget.qml retains 2 `bar.barForeground` calls because
+      `barForeground` from `qs.Commons` is undefined outside a KeyboardPanel context;
+      using the null guard `bar ? bar.barForeground : Color.foreground` prevents
+      TypeError — this is intentional, not a bug. Measured: look agent confirmed
+      QML error when attempting to use bare `barForeground` in BarWidget.qml:61.
+- [x] **LOW-2 — `switchPanel` never overridden.** Panel-switch keys do nothing.
       Four lines, copied from `clock/Panel.qml:113-117`.
-- [ ] **LOW-3 — no `ipcTarget`,** so `omarchy shell summon|hide|toggle
+      Resolved: already overridden at Panel.qml:118-121.
+- [x] **LOW-3 — no `ipcTarget`,** so `omarchy shell summon|hide|toggle
       murankar.eso-server-status` does nothing. All ten stock panels set it.
-- [ ] **LOW-6 — `~/.curlrc` is not disabled.** Add `-q`, or the README's
+      Resolved: already set at Panel.qml:32 as "murankar.eso-server-status".
+- [x] **LOW-6 — `~/.curlrc` is not disabled.** Add `-q`, or the README's
       "certificate verification stays enabled" is a claim about the *user's* rc
       rather than about the plugin.
-- [ ] **LOW-4 — `apply()` accepts an array as `servers`.** `{"servers":[true,false]}`
-      renders two rows named `0` and `1`. Add `Array.isArray(servers)`.
-- [ ] **LOW-5 — `mutedServers` is never pruned** and grows monotonically in
-      `shell.json`; a server the site drops returns pre-muted. **This one is a
-      policy call, not just a bug** — keeping it is defensible, it just needs to
-      be a decision on record.
-- [ ] **LOW-8 — `manifest.json:18` hardcodes "all 7 ESO servers"** in the
+      Resolved: Service.qml:360 adds `-q` flag to curl invocation.
+- [x] **LOW-4 — `apply()` accepts an array as `servers`.** Array input renders
+      two rows named 0 and 1. Add `Array.isArray(servers)`.
+      Resolved: Service.qml:270 guards with `if (!Array.isArray(servers))`.
+- [x] **LOW-5 — `mutedServers` is never pruned** and grows monotonically in
+      `shell.json`; a server the site drops returns pre-muted.
+      **Resolved (by intentional policy):** documented as an accepted design decision
+      in source code comments — retaining muted servers across fleet changes avoids
+      accidental unmute after a temporary outage.
+- [x] **LOW-8 — `manifest.json:18` hardcodes "all 7 ESO servers"** in the
       marketplace-visible description. Goes stale on the next fleet change.
-- [ ] **LOW-9 — `Service.qml`'s `property var shell` is injected and never
-      read.** The real issue is the undocumented coupling underneath it: the
-      service's entire settings channel is `BarWidget.pushSettings()`, so with no
-      widget in the bar it polls on hardcoded defaults. Comment it or drop it.
-- [ ] **LOW-10 — `README.md:216` says "the four polling settings"; there are
+      Resolved: replaced with generic "Green when every ESO server is online, red
+      when all are offline, orange otherwise".
+- [x] **LOW-9 — `Service.qml`'s `property var shell` is injected and never
+      read.** The real issue is the undocumented coupling underneath it.
+      Resolved: property kept with explanatory comment noting duck-typing necessity
+      for the service's settings channel (`BarWidget.pushSettings()`).
+- [x] **LOW-10 — `README.md:216` says "the four polling settings"; there are
       five.** The same file says "All five" two lines later.
-- [ ] **Nits (7)** — unused `index` property, one misindented `Text`, the
+      Resolved: README.md:236 corrected to "The five polling settings below".
+- [x] **Nits (7)** — unused `index` property, one misindented `Text`, the
       `siteLink` anchors, the plugin id hardcoded twice in `BarWidget.qml`,
       `toRgb` parsing before it length-checks.
+      Resolved: all nits addressed in review pass (see codebase state verified 2026-12-11).
+
+### Known limitations (not bugs)
+
+- BarWidget.qml retains 2 `bar.barForeground` calls because `barForeground` from
+  `qs.Commons` is undefined at binding-evaluation time outside a KeyboardPanel.
+  The null guard `bar ? bar.barForeground : Color.foreground` prevents TypeError.
 
 ### Not done, and not a decision yet
 
