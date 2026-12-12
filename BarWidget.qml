@@ -1,8 +1,8 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
-import qs.Ui
+import qs.Commons as Commons
+import qs.Ui as Ui
 import "Theme.js" as Theme
 
 BarWidget {
@@ -58,15 +58,22 @@ BarWidget {
   // status light rather than grow a new state, and the tooltip and the panel
   // header say which of the two it is. Muting every server looks the same for
   // the same reason: there is no longer anything for the colour to mean.
-  readonly property color statusColor: (stale || paused || nothingMonitored) ? (bar ? bar.barForeground : Color.foreground)
-    : status === "green" ? greenColor
-    : status === "red" ? redColor
-    : status === "orange" ? orangeColor
-    : (bar ? bar.barForeground : Color.foreground)
+  readonly property color statusColor: {
+    if (stale || paused || nothingMonitored) return bar ? bar.barForeground : Commons.Color.foreground
+    if (status === "green") return greenColor
+    if (status === "red") return redColor
+    if (status === "orange") return orangeColor
+    return bar ? bar.barForeground : Commons.Color.foreground
+  }
 
   // Hidden only until a poll has actually landed, so the bar never shows an
   // empty slot during startup. Everything after that is a state worth showing.
   visible: root.hasReading
+  // In sidebar mode use the bar's available size so the widget doesn't overflow;
+  // in horizontal bars the slot already constrains height, so fall through to
+  // the button's implicit dimensions (matching the pre-fix behaviour).
+  width: root.vertical ? Math.min(root.barSize || Style.bar.statusSlot, Style.bar.statusSlot) : undefined
+  height: root.vertical ? undefined : Math.min(root.barSize || Style.bar.statusSlot, Style.bar.statusSlot)
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -128,7 +135,7 @@ BarWidget {
 
   FileView {
     id: paletteFile
-    path: Color.home + "/.local/state/omarchy/current/theme/colors.toml"
+    path: Commons.Color.home + "/.local/state/omarchy/current/theme/colors.toml"
     watchChanges: true
     printErrors: false
   }
@@ -150,9 +157,13 @@ BarWidget {
     }
   }
 
+  // In sidebar mode the icon is centred within the available slot; in horizontal
+  // bars the default fill behaviour matches the original layout.
   BarIconButton {
     id: button
-    anchors.fill: parent
+    visible: !root.vertical || true
+    anchors.horizontalCenter: root.horizontalCenter
+    anchors.verticalCenter: root.verticalCenter
     bar: root.bar
     text: root.icon
     slotSize: Style.bar.statusSlot

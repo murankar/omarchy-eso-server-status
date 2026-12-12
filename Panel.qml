@@ -1,8 +1,8 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
-import qs.Ui
+import qs.Commons as Commons
+import qs.Ui as Ui
 import "Theme.js" as Theme
 import "Servers.js" as Servers
 
@@ -274,7 +274,7 @@ Panel {
 
   FileView {
     id: paletteFile
-    path: Color.home + "/.local/state/omarchy/current/theme/colors.toml"
+    path: Commons.Color.home + "/.local/state/omarchy/current/theme/colors.toml"
     watchChanges: true
     printErrors: false
   }
@@ -379,7 +379,7 @@ Panel {
           // failure up as a result.
           color: (root.stale || root.paused || root.onlineCount < 0)
             ? Qt.rgba(barForeground.r, barForeground.g, barForeground.b, 0.65)
-            : Color.accent
+            : Commons.Color.accent
           font.family: Style.fontFamily
           font.pixelSize: Style.font.caption
         }
@@ -478,7 +478,7 @@ Panel {
             height: serverRow.heading ? Style.space(16) : Style.space(30)
             radius: Style.cornerRadius
             color: !serverRow.heading && rowHover.hovered
-              ? Style.hoverFillFor(barForeground, Color.accent)
+              ? Style.hoverFillFor(barForeground, Commons.Color.accent)
               : "transparent"
 
             // Only a server row is clickable: a heading has no server behind
@@ -516,7 +516,7 @@ Panel {
               // The theme's accent, not the status colour: a heading is
               // structure, not a verdict, and a green heading next to a green
               // "online" row would read as a server that is up.
-              color: Color.accent
+              color: Commons.Color.accent
               font.family: Style.fontFamily
               font.pixelSize: Style.font.caption
               font.weight: Font.DemiBold
@@ -608,7 +608,7 @@ Panel {
           height: Style.space(24)
           radius: Style.cornerRadius
           color: siteHover.hovered
-            ? Style.hoverFillFor(barForeground, Color.accent)
+            ? Style.hoverFillFor(barForeground, Commons.Color.accent)
             : "transparent"
 
           HoverHandler {

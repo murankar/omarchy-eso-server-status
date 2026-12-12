@@ -7,6 +7,13 @@ for users of that version; the commit history has the implementation detail.
 
 ---
 
+## v1.4.3 — 2026-12-12
+
+- Fix Qt 6.12 compatibility: replace bare `Color.` references with `Commons.Color.*` aliases to resolve shadowing issue in Omarchy 4.5+.
+- Add vertical bar (sidebar) layout support in the bar icon widget, adapting geometry and centering for sidebar mode.
+
+---
+
 ## 1.4.2 — 2026-11-21
 
 A small correctness fix. No new settings and no schema changes.
