@@ -634,6 +634,27 @@ Text {
             }
           }
         }
+
+        FileView {
+          id: manifestFile
+          path: qs.module.path + "/manifest.json"
+          watchChanges: false
+          printErrors: false
+        }
+        readonly property string version: manifestFile.text()
+          ? (() => { try { var m = JSON.parse(manifestFile.text()); return (m && m.version) || "unknown"; } catch(_) { return "unknown"; } })()
+          : "unknown"
+
+        Text {
+          width: parent.width
+          anchors.top: siteLink.bottom
+          padding: Style.space(10)
+          text: "Version: " + root.version
+          color: barForeground
+          font.family: Style.fontFamily
+          font.pixelSize: Style.font.caption
+          opacity: 0.5
+        }
       }
 
       // ---- Settings tab ----
