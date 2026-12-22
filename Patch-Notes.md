@@ -7,6 +7,14 @@ for users of that version; the commit history has the implementation detail.
 
 ---
 
+## v1.4.4 — 2026-12-21
+
+- Fix the panel's server list collapsing to an empty card: a text label anchored inside the Servers Column stopped Qt from laying the Column out at all.
+- Fix panel text being invisible on a dark popup over a light wallpaper: the panel now uses the popup/theme foreground instead of the bar's wallpaper-contrast text colour.
+- Fix the version line reading "undefined": the manifest path is resolved from the plugin's own directory and the version property now lives on the panel root.
+
+---
+
 ## v1.4.3 — 2026-12-12
 
 - Fix Qt 6.12 compatibility: replace bare `Color.` references with `Commons.Color.*` aliases to resolve shadowing issue in Omarchy 4.5+.
