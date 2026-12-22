@@ -27,6 +27,35 @@ Panel {
 
   readonly property var barIdentity: hostWidget || root
 
+  // barForeground is the BAR's own text colour: it is chosen for contrast
+  // against the wallpaper, so on a light wallpaper it is dark. The popup draws
+  // on a dark panel background, so dark-on-dark text would be invisible. The
+  // panel therefore uses the popup/theme foreground instead.
+  readonly property color contentForeground: bar ? bar.foreground : Commons.Color.foreground
+
+  // This plugin's own directory, taken from where this file lives rather than
+  // from an injected path: the bar injects no manifest object, and `qs.module`
+  // is not a value here, so both leave the version line reading "undefined".
+  // Qt.resolvedUrl is relative to this file, so it resolves to the plugin
+  // directory wherever the plugin is installed.
+  readonly property string pluginDir: decodeURIComponent(
+    String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/$/, ""))
+  readonly property string manifestPath: pluginDir + "/manifest.json"
+
+  // The plugin's own version, read from its manifest. This lives on the root
+  // rather than on a tab column because the version line reads root.version:
+  // a property declared inside a column is not on the root, and reading it
+  // there yields undefined.
+  FileView {
+    id: manifestFile
+    path: root.manifestPath
+    watchChanges: false
+    printErrors: false
+  }
+  readonly property string version: manifestFile.text()
+    ? (() => { try { var m = JSON.parse(manifestFile.text()); return (m && m.version) || "unknown"; } catch(_) { return "unknown"; } })()
+    : "unknown"
+
   // So `omarchy shell summon|hide|toggle murankar.eso-server-status` reaches this
   // panel. Ui/Panel.qml gates its IpcHandler on this being non-empty, and every
   // stock bar-widget panel sets it, so without it the plugin is the only one on
@@ -296,10 +325,10 @@ Panel {
   // Paused is checked before stale and deliberately takes the server name's
   // own colour. A coloured dot beside the word "paused" would be a state claim
   // the panel has withdrawn, so the whole row goes neutral: dot, status and
-  // name all in barForeground. Nothing on screen can then be misread as live.
+  // name all in contentForeground. Nothing on screen can then be misread as live.
   function colorForState(state, muted) {
     if (muted) return root.dimmed
-    if (root.paused) return barForeground
+    if (root.paused) return contentForeground
     if (root.stale) return root.dimmed
     if (state === "online") return root.greenColor
     if (state === "issues") return root.orangeColor
@@ -330,7 +359,7 @@ Panel {
     return "offline"
   }
 
-  readonly property color dimmed: Qt.rgba(barForeground.r, barForeground.g, barForeground.b, 0.45)
+  readonly property color dimmed: Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.45)
 
   KeyboardPanel {
     id: panel
@@ -367,7 +396,7 @@ Panel {
 
         Text {
           text: "ESO Server Status"
-          color: barForeground
+          color: contentForeground
           font.family: Style.fontFamily
           font.pixelSize: Style.font.title
           font.weight: Font.DemiBold
@@ -380,7 +409,7 @@ Panel {
           // and tinting "could not reach esoserverstatus.net" would dress a
           // failure up as a result.
           color: (root.stale || root.paused || root.onlineCount < 0)
-            ? Qt.rgba(barForeground.r, barForeground.g, barForeground.b, 0.65)
+            ? Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.65)
             : Commons.Color.accent
           font.family: Style.fontFamily
           font.pixelSize: Style.font.caption
@@ -389,7 +418,7 @@ Panel {
 
       PanelSeparator {
         width: parent.width
-        foreground: barForeground
+        foreground: contentForeground
       }
 
       // Tab pills, built the same way as the network panel's DNS provider row
@@ -408,7 +437,7 @@ Panel {
           width: tabRow.cellWidth
           active: root.tab === 0
           bordered: true
-          foreground: barForeground
+          foreground: contentForeground
           fontFamily: Style.fontFamily
           fontSize: Style.font.bodySmall
           horizontalPadding: Style.spacing.controlPaddingX
@@ -421,7 +450,7 @@ Panel {
           width: tabRow.cellWidth
           active: root.tab === 1
           bordered: true
-          foreground: barForeground
+          foreground: contentForeground
           fontFamily: Style.fontFamily
           fontSize: Style.font.bodySmall
           horizontalPadding: Style.spacing.controlPaddingX
@@ -432,7 +461,7 @@ Panel {
 
       PanelSeparator {
         width: parent.width
-        foreground: barForeground
+        foreground: contentForeground
       }
 
       Column {
@@ -480,7 +509,7 @@ Panel {
             height: serverRow.heading ? Style.space(16) : Style.space(30)
             radius: Style.cornerRadius
             color: !serverRow.heading && rowHover.hovered
-              ? Style.hoverFillFor(barForeground, Commons.Color.accent)
+              ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
               : "transparent"
 
             // Only a server row is clickable: a heading has no server behind
@@ -547,7 +576,7 @@ Panel {
               checked: !serverRow.muted
               // The row handles the click; the switch only reports the value.
               interactive: false
-              foreground: barForeground
+              foreground: contentForeground
             }
 
             // Right-aligned, sitting clear of the switch by the gap the
@@ -590,7 +619,7 @@ Panel {
               textFormat: Text.PlainText
               text: modelData.label
               elide: Text.ElideRight
-              color: serverRow.muted ? root.dimmed : barForeground
+              color: serverRow.muted ? root.dimmed : contentForeground
               font.family: Style.fontFamily
               font.pixelSize: Style.font.body
             }
@@ -599,7 +628,7 @@ Panel {
 
         PanelSeparator {
           width: parent.width
-          foreground: barForeground
+          foreground: contentForeground
         }
 
         // Reachable without leaving the panel, since left click no longer opens
@@ -610,7 +639,7 @@ Panel {
           height: Style.space(24)
           radius: Style.cornerRadius
           color: siteHover.hovered
-            ? Style.hoverFillFor(barForeground, Commons.Color.accent)
+            ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
             : "transparent"
 
           HoverHandler {
@@ -621,7 +650,7 @@ Text {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             text: "Open esoserverstatus.net"
-            color: barForeground
+            color: contentForeground
             font.family: Style.fontFamily
             font.pixelSize: Style.font.caption
             font.underline: siteHover.hovered
@@ -635,22 +664,11 @@ Text {
           }
         }
 
-        FileView {
-          id: manifestFile
-          path: qs.module.path + "/manifest.json"
-          watchChanges: false
-          printErrors: false
-        }
-        readonly property string version: manifestFile.text()
-          ? (() => { try { var m = JSON.parse(manifestFile.text()); return (m && m.version) || "unknown"; } catch(_) { return "unknown"; } })()
-          : "unknown"
-
         Text {
           width: parent.width
-          anchors.top: siteLink.bottom
           padding: Style.space(10)
           text: "Version: " + root.version
-          color: barForeground
+          color: contentForeground
           font.family: Style.fontFamily
           font.pixelSize: Style.font.caption
           opacity: 0.5
@@ -676,7 +694,7 @@ Text {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             checked: root.paused
-            foreground: barForeground
+            foreground: contentForeground
             onToggled: root.setSetting("paused", !root.paused)
           }
 
@@ -687,7 +705,7 @@ Text {
             anchors.verticalCenter: parent.verticalCenter
             text: "Pause polling"
             elide: Text.ElideRight
-            color: barForeground
+            color: contentForeground
             font.family: Style.fontFamily
             font.pixelSize: Style.font.body
           }
@@ -713,7 +731,7 @@ Text {
             to: 3600
             stepSize: 30
             value: root.intSetting("healthyInterval", 300)
-            foreground: barForeground
+            foreground: contentForeground
             fontFamily: Style.fontFamily
             fontSize: Style.font.bodySmall
             onModified: function(v) { root.queueInterval("healthyInterval", v) }
@@ -736,7 +754,7 @@ Text {
             anchors.verticalCenter: parent.verticalCenter
             text: "Healthy poll (s)"
             elide: Text.ElideRight
-            color: barForeground
+            color: contentForeground
             font.family: Style.fontFamily
             font.pixelSize: Style.font.body
           }
@@ -755,7 +773,7 @@ Text {
             to: 1800
             stepSize: 30
             value: root.intSetting("alertInterval", 60)
-            foreground: barForeground
+            foreground: contentForeground
             fontFamily: Style.fontFamily
             fontSize: Style.font.bodySmall
             onModified: function(v) { root.queueInterval("alertInterval", v) }
@@ -774,7 +792,7 @@ Text {
             anchors.verticalCenter: parent.verticalCenter
             text: "Incident poll (s)"
             elide: Text.ElideRight
-            color: barForeground
+            color: contentForeground
             font.family: Style.fontFamily
             font.pixelSize: Style.font.body
           }
@@ -789,7 +807,7 @@ Text {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             checked: root.boolSetting("notifyRecovery", true)
-            foreground: barForeground
+            foreground: contentForeground
             onToggled: root.setSetting("notifyRecovery", !root.boolSetting("notifyRecovery", true))
           }
 
@@ -800,7 +818,7 @@ Text {
             anchors.verticalCenter: parent.verticalCenter
             text: "Notify on recovery"
             elide: Text.ElideRight
-            color: barForeground
+            color: contentForeground
             font.family: Style.fontFamily
             font.pixelSize: Style.font.body
           }
@@ -815,7 +833,7 @@ Text {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             checked: root.boolSetting("detail", false)
-            foreground: barForeground
+            foreground: contentForeground
             onToggled: root.setSetting("detail", !root.boolSetting("detail", false))
           }
 
@@ -826,7 +844,7 @@ Text {
             anchors.verticalCenter: parent.verticalCenter
             text: "Count in tooltip"
             elide: Text.ElideRight
-            color: barForeground
+            color: contentForeground
             font.family: Style.fontFamily
             font.pixelSize: Style.font.body
           }
