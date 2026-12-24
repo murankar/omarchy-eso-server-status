@@ -1,29 +1,48 @@
 /**
- * Fixture contract tests for the Game Server Status 2.0 providers.
+ * Tests for the Game Server Status 2.0 providers.
  *
- * Scope (Chunk 0): this file only pins the *shape* of the live API payloads we
- * captured as fixtures, so that Chunk 1 (real provider parsers) has a stable
- * baseline to code against and so that an upstream API change is noticed early.
+ * Two layers:
  *
- * NOTE: no provider/ module is imported yet. Provider parse tests (i.e. feeding
- * these fixtures through the real parsers and asserting the normalized output)
- * are added in Chunk 1, next to this file.
+ *   1. Fixture contract tests (Chunk 0): pin the *shape* of the live API
+ *      payloads captured as fixtures, so an upstream API change is noticed
+ *      early.
+ *   2. Provider parse tests (Chunk 1): feed those fixtures -- and mutated
+ *      copies of them -- through the real parsers, and assert the normalized
+ *      output the QML layer consumes.
+ *
+ * Every import below is resolved relative to this file, never to
+ * process.cwd(), so the suite passes no matter where it is invoked from.
  *
  * Run with:
  *   node --test tests/providers.test.js
  */
 
-import test from "node:test";
+import test, { before } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  MAX_ROWS,
+  MAX_BODY_CHARS,
+  plain,
+  safeMessage,
+  computeState,
+  finalize,
+} from "../providers/Normalize.mjs";
+import { esoProvider, parseEso } from "../providers/Eso.mjs";
+import { ffxivProvider, parseFfxiv, WORLD_DC } from "../providers/Ffxiv.mjs";
+import { statuspageProvider, parseStatuspage } from "../providers/Statuspage.mjs";
+import { wowProvider } from "../providers/Wow.mjs";
+import { providers as registry, byId } from "../providers/Registry.mjs";
+
 // Resolve fixtures relative to this test file, never to process.cwd(), so the
 // suite passes no matter where it is invoked from.
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(TESTS_DIR, "fixtures");
+const PROVIDERS_DIR = path.join(TESTS_DIR, "..", "providers");
 
 const FIXTURES = {
   eso: "eso-refresh.json",
@@ -217,10 +236,865 @@ test("WoW components fixture contains a component named \"Realm Status\"", async
 });
 
 // ---------------------------------------------------------------------------
-// Chunk 1 placeholder — provider parse tests land here.
+// Chunk 1 — provider parse tests.
 //
-//   import { parseEsoStatus, ... } from "../providers/index.js";
-//
-// ...asserting that each parser turns the fixtures above into the normalized
-// shape the QML layer consumes.
+// The parsers are pure functions over raw response text, so every test here
+// is a payload in and a normalized result out. Mutations are applied to a
+// *copy* of the fixture data so the fixture files stay untouched.
 // ---------------------------------------------------------------------------
+
+// A deep-ish copy of a JSON fixture, so a mutation never writes through to
+// the shared fixture object.
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function esoPayload(mutate) {
+  const data = clone(FIXTURE_DATA.eso);
+  if (mutate) mutate(data);
+  return JSON.stringify(data);
+}
+
+function ffxivPayload(mutate) {
+  const data = clone(FIXTURE_DATA.ffxivCurrent);
+  if (mutate) mutate(data);
+  return JSON.stringify(data);
+}
+
+function wowPayloads(mutateComponents, mutateStatus) {
+  const components = clone(FIXTURE_DATA.wowComponents);
+  const status = clone(FIXTURE_DATA.wowStatus);
+  if (mutateComponents) mutateComponents(components);
+  if (mutateStatus) mutateStatus(status);
+  return { status: JSON.stringify(status), components: JSON.stringify(components) };
+}
+
+// The fixture data, loaded once, so the mutation helpers above can copy it.
+const FIXTURE_DATA = {
+  eso: null,
+  ffxivCurrent: null,
+  ffxivGate: null,
+  wowStatus: null,
+  wowComponents: null,
+};
+
+// Loaded before any Chunk 1 test runs, so a parse test can start from a known
+// payload without each test re-reading the file.
+before(async () => {
+  FIXTURE_DATA.eso = await loadFixture(FIXTURES.eso);
+  FIXTURE_DATA.ffxivCurrent = await loadFixture(FIXTURES.ffxivCurrent);
+  FIXTURE_DATA.ffxivGate = await loadFixture(FIXTURES.ffxivGate);
+  FIXTURE_DATA.wowStatus = await loadFixture(FIXTURES.wowStatus);
+  FIXTURE_DATA.wowComponents = await loadFixture(FIXTURES.wowComponents);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Normalize helpers
+// ---------------------------------------------------------------------------
+
+test("Normalize exposes the row and body caps", () => {
+  assert.equal(MAX_ROWS, 256);
+  assert.equal(MAX_BODY_CHARS, 65536);
+});
+
+test("plain strips markup and control characters", () => {
+  assert.equal(plain("<script>alert(1)</script>"), "scriptalert1script");
+  assert.equal(plain("PC<b>NA"), "PCbNA");
+  assert.equal(plain("a\u0000b\u001fc"), "abc");
+  assert.equal(plain("with\ttab"), "withtab");
+});
+
+test("plain keeps dots, hyphens, underscores and spaces", () => {
+  assert.equal(plain("PC-NA"), "PC-NA");
+  assert.equal(plain("World of Warcraft"), "World of Warcraft");
+  assert.equal(plain("a.b_c-d e"), "a.b_c-d e");
+});
+
+test("plain falls back to Unknown for empty and stripped input", () => {
+  assert.equal(plain(""), "Unknown");
+  assert.equal(plain(null), "Unknown");
+  assert.equal(plain(undefined), "Unknown");
+  assert.equal(plain("<></>"), "Unknown");
+  assert.equal(plain("***"), "Unknown");
+});
+
+test("safeMessage removes control characters and collapses whitespace", () => {
+  assert.equal(safeMessage("hello\n\tworld"), "hello world");
+  assert.equal(safeMessage("  padded  "), "padded");
+  assert.equal(safeMessage("a\u0000b"), "a b");
+  assert.equal(safeMessage(null), "");
+});
+
+test("safeMessage caps the length at 200 characters", () => {
+  const long = "x".repeat(500);
+  assert.equal(safeMessage(long).length, 200);
+  assert.equal(safeMessage(long), "x".repeat(200));
+});
+
+test("computeState maps to the allowed state set", () => {
+  assert.equal(computeState("online"), "online");
+  assert.equal(computeState("offline"), "offline");
+  assert.equal(computeState("issues"), "issues");
+  assert.equal(computeState("maintenance"), "maintenance");
+  assert.equal(computeState("unknown"), "unknown");
+  assert.equal(computeState("nonsense"), "unknown");
+  assert.equal(computeState(undefined), "unknown");
+  assert.equal(computeState("ONLINE"), "online");
+});
+
+test("finalize rejects invalid counts", () => {
+  assert.equal(finalize({ onlineCount: 0, totalCount: 0 }), null);
+  assert.equal(finalize({ onlineCount: 1, totalCount: -1 }), null);
+  assert.equal(finalize({ onlineCount: -1, totalCount: 5 }), null);
+  assert.equal(finalize({ onlineCount: "3", totalCount: "5" }), null);
+  assert.equal(finalize({ onlineCount: 1.5, totalCount: 5 }), null);
+  assert.equal(finalize({ onlineCount: 1, totalCount: 5, maxRows: 4 }), null);
+  assert.equal(finalize({}), null);
+});
+
+test("finalize clamps onlineCount to totalCount and drops online problems", () => {
+  const result = finalize({
+    onlineCount: 9,
+    totalCount: 5,
+    problems: [
+      { key: "a", label: "A", group: "G", state: "online" },
+      { key: "b", label: "B", group: "G", state: "offline" },
+    ],
+  });
+  assert.ok(result);
+  assert.equal(result.onlineCount, 5);
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].key, "b");
+});
+
+test("finalize returns green, orange and red by the documented rule", () => {
+  const green = finalize({ onlineCount: 3, totalCount: 3, problems: [] });
+  assert.equal(green.status, "green");
+
+  const orange = finalize({
+    onlineCount: 2,
+    totalCount: 3,
+    problems: [{ key: "a", label: "A", group: "G", state: "offline" }],
+  });
+  assert.equal(orange.status, "orange");
+
+  const red = finalize({
+    onlineCount: 0,
+    totalCount: 2,
+    problems: [
+      { key: "a", label: "A", group: "G", state: "offline" },
+      { key: "b", label: "B", group: "G", state: "offline" },
+    ],
+  });
+  assert.equal(red.status, "red");
+});
+
+test("finalize treats issues and maintenance as orange, not red", () => {
+  const issues = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "G", state: "issues" }],
+  });
+  assert.equal(issues.status, "orange");
+
+  const maintenance = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "G", state: "maintenance" }],
+  });
+  assert.equal(maintenance.status, "orange");
+
+  const unknown = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "G", state: "unknown" }],
+  });
+  assert.equal(unknown.status, "orange");
+});
+
+test("finalize dedupes problems and sanitizes their fields", () => {
+  const result = finalize({
+    onlineCount: 1,
+    totalCount: 2,
+    problems: [
+      { key: "a<b>", label: "<i>Label</i>", group: "<g>", state: "offline" },
+      { key: "ab", label: "Other", group: "G", state: "offline" },
+    ],
+  });
+  assert.ok(result);
+  // "a<b>" sanitizes to "ab", which collides with the second entry.
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].label, "iLabeli");
+  assert.equal(result.problems[0].group, "g");
+});
+
+test("finalize limits the problem list to maxRows", () => {
+  const problems = [];
+  for (let i = 0; i < 300; i++) {
+    problems.push({ key: `k${i}`, label: `L${i}`, group: "G", state: "offline" });
+  }
+  // The fleet itself has to fit inside maxRows, so the reading is refused
+  // before the problem list is even looked at.
+  assert.equal(
+    finalize({ onlineCount: 0, totalCount: 300, problems, maxRows: 256 }),
+    null,
+  );
+
+  const result = finalize({
+    onlineCount: 0,
+    totalCount: 256,
+    problems: problems.slice(0, 300),
+    maxRows: 256,
+  });
+  assert.ok(result);
+  assert.equal(result.problems.length, 256);
+});
+
+test("finalize keeps an empty group empty", () => {
+  const result = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "", state: "offline" }],
+  });
+  assert.ok(result);
+  assert.equal(result.problems[0].group, "");
+});
+
+test("finalize bounds the message", () => {
+  const result = finalize({
+    onlineCount: 1,
+    totalCount: 1,
+    problems: [],
+    message: "y".repeat(400),
+  });
+  assert.ok(result);
+  assert.equal(result.message.length, 200);
+});
+
+// ---------------------------------------------------------------------------
+// 8. ESO provider
+// ---------------------------------------------------------------------------
+
+test("ESO fixture parses green with 7/7 and no problems", () => {
+  const result = parseEso({ refresh: esoPayload() });
+  assert.ok(result, "ESO fixture should parse");
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "green");
+  assert.equal(result.onlineCount, 7);
+  assert.equal(result.totalCount, 7);
+  assert.deepEqual(result.problems, []);
+  assert.equal(typeof result.message, "string");
+});
+
+test("ESO provider object has the documented shape", () => {
+  assert.equal(esoProvider.id, "eso");
+  assert.equal(esoProvider.name, "Elder Scrolls Online");
+  assert.equal(esoProvider.shortName, "ESO");
+  assert.equal(esoProvider.siteUrl, "https://esoserverstatus.net/");
+  assert.equal(esoProvider.maxRows, 256);
+  assert.equal(esoProvider.maxBodyChars, 65536);
+  assert.equal(typeof esoProvider.parse, "function");
+  assert.equal(esoProvider.requests.length, 1);
+  assert.equal(esoProvider.requests[0].id, "refresh");
+  assert.equal(esoProvider.requests[0].url, "https://esoserverstatus.net/api/refresh");
+});
+
+test("ESO one server offline gives one problem and orange", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      d.servers["PC-NA"] = false;
+    }),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 6);
+  assert.equal(result.totalCount, 7);
+  assert.equal(result.problems.length, 1);
+
+  const problem = result.problems[0];
+  assert.equal(problem.key, "PC-NA");
+  assert.equal(problem.label, "PC");
+  assert.equal(problem.group, "NA");
+  assert.equal(problem.state, "offline");
+});
+
+test("ESO a server with status 2 is issues, not offline", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      d.servers["PC-NA"] = 2;
+    }),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 6);
+  assert.equal(result.totalCount, 7);
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].state, "issues");
+  assert.equal(result.problems[0].label, "PC");
+  assert.equal(result.problems[0].group, "NA");
+});
+
+test("ESO all servers at status 2 is orange, not red", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      for (const key of Object.keys(d.servers)) d.servers[key] = 2;
+    }),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 7);
+  assert.equal(result.problems.length, 7);
+  for (const problem of result.problems) assert.equal(problem.state, "issues");
+});
+
+test("ESO all servers offline is red with 7 problems", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      for (const key of Object.keys(d.servers)) d.servers[key] = false;
+    }),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "red");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 7);
+  assert.equal(result.problems.length, 7);
+  for (const problem of result.problems) assert.equal(problem.state, "offline");
+});
+
+test("ESO keeps the test server's own name and gives it its own group", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      d.servers["PC-PTS"] = false;
+    }),
+  });
+  assert.ok(result);
+  const problem = result.problems.find((p) => p.key === "PC-PTS");
+  assert.ok(problem, "PC-PTS should be reported as a problem");
+  assert.equal(problem.label, "PC-PTS");
+  assert.equal(problem.group, "Public Test Server");
+});
+
+test("ESO maps PS4 to PlayStation and keeps XBOX and PC as they are", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      d.servers["PS4-NA"] = false;
+      d.servers["XBOX-EU"] = false;
+    }),
+  });
+  assert.ok(result);
+  const ps4 = result.problems.find((p) => p.key === "PS4-NA");
+  const xbox = result.problems.find((p) => p.key === "XBOX-EU");
+  assert.equal(ps4.label, "PlayStation");
+  assert.equal(ps4.group, "NA");
+  assert.equal(xbox.label, "XBOX");
+  assert.equal(xbox.group, "EU");
+});
+
+test("ESO sanitizes a markup-shaped key so it cannot reach the label", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      d.servers["<img src=x onerror=alert(1)>-NA"] = false;
+    }),
+  });
+  assert.ok(result);
+  const problem = result.problems.find((p) => p.key.includes("onerror"));
+  assert.ok(problem, "the hostile key should still be reported");
+  assert.ok(!problem.key.includes("<"), `key contains "<": ${problem.key}`);
+  assert.ok(!problem.key.includes(">"), `key contains ">": ${problem.key}`);
+  assert.ok(!problem.label.includes("<"), `label contains "<": ${problem.label}`);
+  assert.ok(!problem.label.includes(">"), `label contains ">": ${problem.label}`);
+});
+
+test("ESO carries the payload message through safeMessage", () => {
+  const result = parseEso({
+    refresh: esoPayload((d) => {
+      d.message = "Scheduled maintenance\nhappening";
+    }),
+  });
+  assert.ok(result);
+  assert.equal(result.message, "Scheduled maintenance happening");
+});
+
+test("ESO returns null for malformed payloads", () => {
+  assert.equal(parseEso({}), null, "missing refresh payload");
+  assert.equal(parseEso({ refresh: "not json" }), null, "invalid JSON");
+  assert.equal(parseEso({ refresh: "null" }), null, "JSON null");
+  assert.equal(parseEso({ refresh: "[]" }), null, "JSON array");
+  assert.equal(parseEso({ refresh: JSON.stringify({ message: "no servers" }) }), null, "missing servers");
+  assert.equal(
+    parseEso({ refresh: JSON.stringify({ servers: [] }) }),
+    null,
+    "servers is an array",
+  );
+  assert.equal(
+    parseEso({ refresh: JSON.stringify({ servers: {} }) }),
+    null,
+    "servers is empty",
+  );
+  assert.equal(parseEso({ refresh: undefined }), null, "undefined payload");
+  assert.equal(parseEso({ refresh: 42 }), null, "non-string payload");
+});
+
+test("ESO returns null for an oversized body", () => {
+  const oversized = "x".repeat(MAX_BODY_CHARS + 1);
+  assert.equal(parseEso({ refresh: oversized }), null);
+});
+
+test("ESO returns null for more than 256 servers", () => {
+  const servers = {};
+  for (let i = 0; i < 257; i++) servers[`PC-${i}`] = true;
+  assert.equal(parseEso({ refresh: JSON.stringify({ servers }) }), null);
+});
+
+test("ESO accepts exactly 256 servers", () => {
+  const servers = {};
+  for (let i = 0; i < 256; i++) servers[`PC-${i}`] = true;
+  const result = parseEso({ refresh: JSON.stringify({ servers }) });
+  assert.ok(result);
+  assert.equal(result.totalCount, 256);
+  assert.equal(result.status, "green");
+});
+
+// ---------------------------------------------------------------------------
+// 9. FFXIV provider
+// ---------------------------------------------------------------------------
+
+test("FFXIV fixture parses green with 85/85 and no problems", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result, "FFXIV fixture should parse");
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "green");
+  assert.equal(result.onlineCount, 85);
+  assert.equal(result.totalCount, 85);
+  assert.deepEqual(result.problems, []);
+});
+
+test("FFXIV provider object has the documented shape", () => {
+  assert.equal(ffxivProvider.id, "ffxiv");
+  assert.equal(ffxivProvider.name, "Final Fantasy XIV");
+  assert.equal(ffxivProvider.shortName, "FFXIV");
+  assert.equal(ffxivProvider.siteUrl, "https://na.finalfantasyxiv.com/lodestone/worldstatus/");
+  assert.equal(ffxivProvider.maxRows, 256);
+  assert.equal(ffxivProvider.maxBodyChars, 65536);
+  assert.equal(typeof ffxivProvider.parse, "function");
+  assert.equal(ffxivProvider.requests.length, 2);
+  assert.equal(ffxivProvider.requests[0].id, "current");
+  assert.equal(ffxivProvider.requests[0].url, "https://frontier.ffxiv.com/worldStatus/current_status.json");
+  assert.equal(ffxivProvider.requests[0].optional, undefined);
+  assert.equal(ffxivProvider.requests[1].id, "gate");
+  assert.equal(ffxivProvider.requests[1].url, "https://frontier.ffxiv.com/worldStatus/gate_status.json");
+  assert.equal(ffxivProvider.requests[1].optional, true);
+});
+
+test("FFXIV the world map covers every world in the fixture", () => {
+  const worlds = Object.keys(FIXTURE_DATA.ffxivCurrent);
+  for (const world of worlds) {
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(WORLD_DC, world),
+      `WORLD_DC is missing "${world}"`,
+    );
+  }
+  assert.equal(Object.keys(WORLD_DC).length, 85);
+});
+
+test("FFXIV one world offline gives one problem and orange", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload((d) => {
+      d.Gilgamesh = 3;
+    }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 84);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 1);
+
+  const problem = result.problems[0];
+  assert.equal(problem.key, "Gilgamesh");
+  assert.equal(problem.label, "Gilgamesh");
+  assert.equal(problem.group, "Aether");
+  assert.equal(problem.state, "offline");
+});
+
+test("FFXIV all worlds offline is red with 85 problems and no Other group", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload((d) => {
+      for (const key of Object.keys(d)) d[key] = 0;
+    }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "red");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 85);
+  for (const problem of result.problems) {
+    assert.ok(problem.group, `problem ${problem.key} has an empty group`);
+    assert.notEqual(problem.group, "Other", `problem ${problem.key} fell through to "Other"`);
+  }
+});
+
+test("FFXIV a failed gate adds a Login service problem", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify({ status: 0 }),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 85);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 1);
+
+  const problem = result.problems[0];
+  assert.equal(problem.key, "gate");
+  assert.equal(problem.label, "Login service");
+  assert.equal(problem.group, "Login");
+  assert.equal(problem.state, "offline");
+});
+
+test("FFXIV a healthy gate adds no problem", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify({ status: 1 }),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "green");
+  assert.deepEqual(result.problems, []);
+});
+
+test("FFXIV ignores a malformed gate instead of failing the provider", () => {
+  for (const gate of ["not json", "{}", "[]", "null", ""]) {
+    const result = parseFfxiv({ current: ffxivPayload(), gate });
+    assert.ok(result, `gate ${JSON.stringify(gate)} should not fail the provider`);
+    assert.equal(result.status, "green");
+    assert.deepEqual(result.problems, []);
+  }
+});
+
+test("FFXIV works with no gate payload at all", () => {
+  const result = parseFfxiv({ current: ffxivPayload() });
+  assert.ok(result);
+  assert.equal(result.status, "green");
+  assert.deepEqual(result.problems, []);
+});
+
+test("FFXIV returns null for malformed current payloads", () => {
+  assert.equal(parseFfxiv({}), null, "missing current payload");
+  assert.equal(parseFfxiv({ current: "not json" }), null, "invalid JSON");
+  assert.equal(parseFfxiv({ current: "[]" }), null, "JSON array");
+  assert.equal(parseFfxiv({ current: "{}" }), null, "empty object");
+  assert.equal(parseFfxiv({ current: JSON.stringify({ Gilgamesh: "1" }) }), null, "non-numeric value");
+  assert.equal(parseFfxiv({ current: 42 }), null, "non-string payload");
+});
+
+test("FFXIV returns null for an oversized current payload", () => {
+  const oversized = "x".repeat(MAX_BODY_CHARS + 1);
+  assert.equal(parseFfxiv({ current: oversized }), null);
+});
+
+test("FFXIV returns null for more than 256 worlds", () => {
+  const worlds = {};
+  for (let i = 0; i < 257; i++) worlds[`World${i}`] = 1;
+  assert.equal(parseFfxiv({ current: JSON.stringify(worlds) }), null);
+});
+
+// ---------------------------------------------------------------------------
+// 10. WoW provider
+// ---------------------------------------------------------------------------
+
+test("WoW fixture parses green with 1/1 and no problems", () => {
+  const result = wowProvider.parse(wowPayloads());
+  assert.ok(result, "WoW fixture should parse");
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "green");
+  assert.equal(result.onlineCount, 1);
+  assert.equal(result.totalCount, 1);
+  assert.deepEqual(result.problems, []);
+});
+
+test("WoW provider object has the documented shape", () => {
+  assert.equal(wowProvider.id, "wow");
+  assert.equal(wowProvider.name, "World of Warcraft");
+  assert.equal(wowProvider.shortName, "WoW");
+  assert.equal(wowProvider.siteUrl, "https://worldofwarcraft.statuspage.io/");
+  assert.equal(wowProvider.maxRows, 256);
+  assert.equal(wowProvider.maxBodyChars, 65536);
+  assert.equal(typeof wowProvider.parse, "function");
+  assert.equal(wowProvider.requests.length, 2);
+  assert.equal(wowProvider.requests[0].id, "status");
+  assert.equal(wowProvider.requests[0].url, "https://worldofwarcraft.statuspage.io/api/v2/status.json");
+  assert.equal(wowProvider.requests[1].id, "components");
+  assert.equal(wowProvider.requests[1].url, "https://worldofwarcraft.statuspage.io/api/v2/components.json");
+});
+
+test("WoW degraded performance is issues and orange", () => {
+  const result = wowProvider.parse(
+    wowPayloads((c) => {
+      c.components[0].status = "degraded_performance";
+    }),
+  );
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 1);
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].state, "issues");
+  assert.equal(result.problems[0].label, "Realm Status");
+});
+
+test("WoW under maintenance is maintenance and orange", () => {
+  const result = wowProvider.parse(
+    wowPayloads((c) => {
+      c.components[0].status = "under_maintenance";
+    }),
+  );
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].state, "maintenance");
+  assert.equal(result.problems[0].label, "Realm Status");
+});
+
+test("WoW partial outage is offline and red", () => {
+  const result = wowProvider.parse(
+    wowPayloads((c) => {
+      c.components[0].status = "partial_outage";
+    }),
+  );
+  assert.ok(result);
+  assert.equal(result.status, "red");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 1);
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].state, "offline");
+  assert.equal(result.problems[0].label, "Realm Status");
+});
+
+test("WoW without a Realm Status component falls back to the overall indicator", () => {
+  const result = wowProvider.parse(
+    wowPayloads(
+      (c) => {
+        c.components[0].name = "Something Else";
+      },
+      (s) => {
+        s.status.indicator = "critical";
+      },
+    ),
+  );
+  assert.ok(result);
+  assert.equal(result.status, "red");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 1);
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].key, "status");
+  assert.equal(result.problems[0].label, "Realm Status");
+  assert.equal(result.problems[0].state, "offline");
+});
+
+test("WoW without a Realm Status component and a healthy indicator is green", () => {
+  const result = wowProvider.parse(
+    wowPayloads((c) => {
+      c.components = [];
+    }),
+  );
+  assert.ok(result);
+  assert.equal(result.status, "green");
+  assert.equal(result.totalCount, 1);
+  assert.deepEqual(result.problems, []);
+});
+
+test("WoW a single tracked component takes the worse of its own and the overall state", () => {
+  // The component says operational but the page says critical: the page's
+  // wider truth wins.
+  const result = wowProvider.parse(
+    wowPayloads(
+      null,
+      (s) => {
+        s.status.indicator = "critical";
+      },
+    ),
+  );
+  assert.ok(result);
+  assert.equal(result.status, "red");
+  assert.equal(result.problems[0].state, "offline");
+});
+
+test("Statuspage returns null for malformed payloads", () => {
+  assert.equal(parseStatuspage({}, wowProvider.options || {}), null, "no payloads");
+  const good = wowPayloads();
+  assert.equal(parseStatuspage({ status: "not json", components: good.components }, {}), null);
+  assert.equal(parseStatuspage({ status: good.status, components: "not json" }, {}), null);
+  assert.equal(parseStatuspage({ status: "[]", components: good.components }, {}), null);
+  assert.equal(
+    parseStatuspage({ status: JSON.stringify({}), components: good.components }, {}),
+    null,
+    "status has no indicator",
+  );
+  assert.equal(
+    parseStatuspage({ status: good.status, components: JSON.stringify({}) }, {}),
+    null,
+    "components has no components array",
+  );
+});
+
+test("Statuspage returns null for an oversized payload", () => {
+  const good = wowPayloads();
+  assert.equal(
+    parseStatuspage({ status: "x".repeat(MAX_BODY_CHARS + 1), components: good.components }, {}),
+    null,
+  );
+});
+
+test("Statuspage with no componentNames tracks every component", () => {
+  const provider = statuspageProvider({
+    id: "test",
+    name: "Test Page",
+    shortName: "Test",
+    siteUrl: "https://example.invalid/",
+    baseUrl: "https://example.invalid",
+    componentNames: [],
+  });
+  const payloads = wowPayloads((c) => {
+    c.components = [
+      { id: "a", name: "Alpha", status: "operational" },
+      { id: "b", name: "Beta", status: "partial_outage" },
+    ];
+  });
+  const result = provider.parse(payloads);
+  assert.ok(result);
+  assert.equal(result.totalCount, 2);
+  assert.equal(result.onlineCount, 1);
+  assert.equal(result.status, "orange");
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].key, "b");
+  assert.equal(result.problems[0].label, "Beta");
+});
+
+test("Statuspage with several tracked components ignores the overall indicator", () => {
+  const provider = statuspageProvider({
+    id: "test",
+    name: "Test Page",
+    shortName: "Test",
+    siteUrl: "https://example.invalid/",
+    baseUrl: "https://example.invalid",
+    componentNames: ["Alpha", "Beta"],
+  });
+  const payloads = wowPayloads(
+    (c) => {
+      c.components = [
+        { id: "a", name: "Alpha", status: "operational" },
+        { id: "b", name: "Beta", status: "operational" },
+      ];
+    },
+    (s) => {
+      s.status.indicator = "critical";
+    },
+  );
+  const result = provider.parse(payloads);
+  assert.ok(result);
+  assert.equal(result.totalCount, 2);
+  assert.equal(result.onlineCount, 2);
+  assert.equal(result.status, "green");
+  assert.deepEqual(result.problems, []);
+});
+
+// ---------------------------------------------------------------------------
+// 11. Registry
+// ---------------------------------------------------------------------------
+
+test("Registry lists the providers in order", () => {
+  assert.ok(Array.isArray(registry));
+  assert.equal(registry.length, 3);
+  assert.deepEqual(
+    registry.map((p) => p.id),
+    ["eso", "ffxiv", "wow"],
+  );
+});
+
+test("Registry providers have unique ids and the required fields", () => {
+  const ids = new Set();
+  for (const provider of registry) {
+    assert.equal(typeof provider.id, "string");
+    assert.ok(provider.id.length > 0, "provider id must not be empty");
+    assert.equal(typeof provider.name, "string");
+    assert.ok(provider.name.length > 0, "provider name must not be empty");
+    assert.equal(typeof provider.shortName, "string");
+    assert.ok(provider.shortName.length > 0, "provider shortName must not be empty");
+    assert.equal(typeof provider.siteUrl, "string");
+    assert.ok(provider.siteUrl.startsWith("https://"), `siteUrl must be https: ${provider.siteUrl}`);
+    assert.equal(typeof provider.icon, "string");
+    assert.equal(typeof provider.parse, "function");
+    assert.equal(typeof provider.maxRows, "number");
+    assert.ok(provider.maxRows > 0 && provider.maxRows <= 256, "maxRows must be 1..256");
+    assert.equal(typeof provider.maxBodyChars, "number");
+    assert.ok(provider.maxBodyChars > 0 && provider.maxBodyChars <= 65536, "maxBodyChars must be 1..65536");
+    assert.ok(Array.isArray(provider.requests) && provider.requests.length > 0, "provider needs requests");
+
+    for (const request of provider.requests) {
+      assert.equal(typeof request.id, "string");
+      assert.ok(request.id.length > 0, "request id must not be empty");
+      assert.equal(typeof request.url, "string");
+      assert.ok(request.url.startsWith("https://"), `request url must be https: ${request.url}`);
+      if (request.headers !== undefined) {
+        assert.ok(Array.isArray(request.headers), "request headers must be an array");
+        for (const header of request.headers) assert.equal(typeof header, "string");
+      }
+    }
+
+    assert.equal(ids.has(provider.id), false, `duplicate provider id "${provider.id}"`);
+    ids.add(provider.id);
+  }
+});
+
+test("byId finds each provider and returns null for an unknown id", () => {
+  assert.equal(byId("eso"), registry[0]);
+  assert.equal(byId("ffxiv"), registry[1]);
+  assert.equal(byId("wow"), registry[2]);
+  assert.equal(byId("nope"), null);
+  assert.equal(byId(""), null);
+  assert.equal(byId(undefined), null);
+});
+
+test("every registry provider parses its own fixtures without throwing", () => {
+  const payloads = {
+    eso: { refresh: esoPayload() },
+    ffxiv: { current: ffxivPayload(), gate: JSON.stringify(FIXTURE_DATA.ffxivGate) },
+    wow: wowPayloads(),
+  };
+  for (const provider of registry) {
+    const result = provider.parse(payloads[provider.id]);
+    assert.ok(result, `${provider.id} should parse its fixture`);
+    assert.equal(result.ok, true);
+    assert.equal(typeof result.status, "string");
+    assert.ok(["green", "orange", "red"].includes(result.status));
+    assert.equal(typeof result.onlineCount, "number");
+    assert.equal(typeof result.totalCount, "number");
+    assert.ok(Array.isArray(result.problems));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. Path independence
+// ---------------------------------------------------------------------------
+
+test("the provider modules are on disk where the import paths say they are", () => {
+  for (const name of [
+    "Normalize.mjs",
+    "Eso.mjs",
+    "Ffxiv.mjs",
+    "Statuspage.mjs",
+    "Wow.mjs",
+    "Registry.mjs",
+  ]) {
+    assert.ok(
+      existsSync(path.join(PROVIDERS_DIR, name)),
+      `missing provider module: ${name}`,
+    );
+  }
+});
+
