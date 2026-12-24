@@ -424,6 +424,10 @@ Panel {
             kind: "problem",
             label: String(entry.label === undefined ? "" : entry.label),
             state: String(entry.state === undefined ? "unknown" : entry.state),
+            // The hint, when the service attached one. It says why the row
+            // is down -- a routine window, or the lack of one -- and it is
+            // what the row's own wording is built from.
+            hint: String(entry.hint || ""),
             providerId: provider.id,
             siteUrl: String(provider.siteUrl || ""),
           })
@@ -496,16 +500,24 @@ Panel {
   }
 
   // The right-hand text for a problem row. The wording is the service's own:
-  // offline, ongoing issues, maintenance, unknown.
+  // offline, ongoing issues, maintenance, unknown -- and, where the service
+  // attached a hint, the more precise "likely scheduled maintenance" or
+  // "potentially unscheduled outage".
   //
   // Paused and stale are checked before the state itself, exactly as the
   // colour is. A row that says "offline" while the panel says the polling is
   // paused or the status is unavailable would claim a live reading the panel
   // has withdrawn -- so the row says "paused" or "unknown" instead, and the
   // two always agree.
-  function textForState(state) {
+  //
+  // The hint is a guess about *why* a row is down, so it is worded as one.
+  // An outage that happens to land outside the game's maintenance window is
+  // not thereby proven unscheduled, and the "potentially" says so.
+  function textForState(state, hint) {
     if (root.paused) return "paused"
     if (root.stale) return "unknown"
+    if (hint === "scheduled") return "likely scheduled maintenance"
+    if (hint === "unscheduled") return "potentially unscheduled outage"
     if (state === "offline") return "offline"
     if (state === "issues") return "ongoing issues"
     if (state === "maintenance") return "maintenance"
@@ -550,8 +562,41 @@ Panel {
     var serverWord = total === 1 ? "server" : "servers"
 
     if (result.status === "green") return "All " + total + " " + serverWord + " online"
+
+    // A fleet that is wholly down inside its maintenance window is being
+    // worked on, not broken. That is worth its own line: the count would
+    // otherwise say "0 of 85 servers online" and read like an outage.
+    //
+    // The condition is deliberately narrow -- every problem of the game must
+    // be a maintenance (or carry a scheduled hint). One stray offline row
+    // among the rest means something is wrong with that one, and the count
+    // says so.
+    if (root.allMaintenance(result)) return "Likely scheduled maintenance"
+
     if (result.status === "red") return "All " + total + " " + serverWord + " offline"
     return online + " of " + total + " " + serverWord + " online"
+  }
+
+  // Are all of a game's problems the game's own maintenance window?
+  //
+  // A problem that says "maintenance" or carries a scheduled hint counts;
+  // anything else does not. A game with no problems at all does not count
+  // either -- there is nothing being worked on.
+  function allMaintenance(result) {
+    if (!result || typeof result !== "object") return false
+    var problems = result.problems
+    if (!problems || typeof problems.length !== "number" || problems.length === 0) return false
+
+    for (var i = 0; i < problems.length; i++) {
+      var problem = problems[i]
+      if (!problem || typeof problem !== "object") return false
+      var state = String(problem.state === undefined ? "" : problem.state)
+      var hint = String(problem.hint === undefined ? "" : problem.hint)
+      if (state === "maintenance") continue
+      if (hint === "scheduled") continue
+      return false
+    }
+    return true
   }
 
   // The panel never claims a freshness it does not have. A failed poll and a
@@ -864,7 +909,10 @@ Panel {
                   anchors.rightMargin: Style.space(2)
                   anchors.verticalCenter: parent.verticalCenter
                   textFormat: Text.PlainText
-                  text: root.textForState(modelData.state)
+                  // Qualified through the delegate's own id, so the binding
+                  // knows where the data comes from and re-evaluates when the
+                  // row's hint changes.
+                  text: root.textForState(problemRow.modelData.state, problemRow.modelData.hint)
                   color: root.colorForState(modelData.state)
                   font.family: Style.fontFamily
                   font.pixelSize: Style.font.caption

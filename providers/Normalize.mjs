@@ -38,6 +38,16 @@ export var SEVERITY = {
   offline: 3,
 };
 
+// The hints a problem row may carry.
+//
+// A hint is a guess about *why* a row is down, never a fact: "scheduled" says
+// this looks like the game's usual maintenance window, "unscheduled" says it
+// does not. The UI words both as "likely" / "potentially" for that reason.
+//
+// Only these two values are carried. Anything else is dropped rather than
+// passed through, so a hint can never become a channel for remote text.
+export var HINTS = ["scheduled", "unscheduled"];
+
 // Reduce a remote string to something that can only be a name. A name that is
 // entirely stripped is reported as unknown rather than passed through, so a
 // payload of pure markup cannot reach a label by having nothing left to
@@ -70,6 +80,22 @@ export function computeState(value) {
     if (STATES[i] === text) return text;
   }
   return "unknown";
+}
+
+// Map an arbitrary hint onto the allowed set.
+//
+// An absent hint is absent: the function returns "" so the caller can leave
+// the field off the row entirely rather than write an empty string into it.
+// An unrecognized hint is dropped the same way an unrecognized state becomes
+// "unknown" -- but here it is simply lost, because a wrong hint would be a
+// claim about the world that nobody made.
+export function computeHint(value) {
+  if (value === undefined || value === null) return "";
+  var text = String(value).toLowerCase();
+  for (var i = 0; i < HINTS.length; i++) {
+    if (HINTS[i] === text) return text;
+  }
+  return "";
 }
 
 // The worse of two states, by SEVERITY.
@@ -124,12 +150,21 @@ export function finalize(options) {
       // heading, and inventing a group name would mislabel the row.
       var cleanedGroup = group === "" ? "" : plain(group);
 
-      problems.push({
+      // The hint is carried through, but only when it is one of the two
+      // allowed values -- and only when it is there at all. A row without a
+      // hint must not grow a `hint` field with an empty value: the shape of
+      // a problem is part of the contract the UI reads.
+      var hint = computeHint(entry.hint);
+
+      var problem = {
         key: key,
         label: plain(entry.label),
         group: cleanedGroup,
         state: state,
-      });
+      };
+      if (hint !== "") problem.hint = hint;
+
+      problems.push(problem);
     }
   }
 

@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import "providers/Registry.mjs" as Registry
 import "providers/Eso.mjs" as EsoModule
+import "providers/Maintenance.mjs" as Maintenance
 
 // The single network owner for the Game Server Status plugin.
 //
@@ -698,6 +699,31 @@ Item {
       return
     }
 
+    // The maintenance model runs on the parsed reading, before anything is
+    // published or announced.
+    //
+    // It answers one question: is a down fleet being worked on, or is it
+    // broken? A provider that publishes a maintenance routine answers it
+    // from the clock (and, for ESO, from the site's own message); one that
+    // does not is left exactly as it was parsed.
+    //
+    // It is applied *after* the parse so the parse itself stays pure: the
+    // parsers are pure functions over a payload, and the clock belongs to
+    // the layer that has one.
+    //
+    // A failure here is treated like a failed parse: a reading that cannot
+    // be believed is not a partial reading.
+    try {
+      result = Maintenance.applyMaintenance(result, provider, Date.now() / 1000)
+    } catch (e) {
+      result = null
+    }
+
+    if (!result) {
+      root.failProvider()
+      return
+    }
+
     var state = root.stateFor(provider.id) || root.blankState(provider.id)
     var previousStatus = state.beforeStatus
     var wasEverReported = state.everReported
@@ -806,7 +832,18 @@ Item {
   // -------------------------------------------------------------------------
 
   // The wording for one problem row.
-  function problemStateText(state) {
+  //
+  // The hint comes first, because it is the more specific word: a row that
+  // is down during the game's maintenance window is "likely scheduled
+  // maintenance", and one that is down outside it is a "potentially
+  // unscheduled outage". Both are hedges on purpose -- the routine is
+  // evidence, not proof, and the wording says so.
+  //
+  // A row with no hint falls back to its state, which is what the service
+  // said about it.
+  function problemStateText(state, hint) {
+    if (hint === "scheduled") return "likely scheduled maintenance"
+    if (hint === "unscheduled") return "potentially unscheduled outage"
     if (state === "offline") return "offline"
     if (state === "issues") return "ongoing issues"
     if (state === "maintenance") return "maintenance"
@@ -822,7 +859,7 @@ Item {
     var body = result.onlineCount + " of " + result.totalCount + " servers online"
     var problems = result.problems || []
     if (problems.length === 1) {
-      body += " - " + problems[0].label + " " + root.problemStateText(problems[0].state)
+      body += " - " + problems[0].label + " " + root.problemStateText(problems[0].state, problems[0].hint)
     } else if (problems.length > 1) {
       body += " - " + problems.length + " problems"
     }

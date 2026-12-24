@@ -221,6 +221,20 @@ export var ffxivProvider = {
       optional: true,
     },
   ],
+  // When the worlds are usually down.
+  //
+  // FFXIV runs its weekly maintenance on Tuesday mornings, around 02:00 PST,
+  // which is 10:00 UTC. The window is given its longest observed length (24
+  // hours) because a maintenance that runs longer than expected is still a
+  // maintenance -- and because the world status feed carries no message of
+  // its own to corroborate it.
+  //
+  // So this window is the only evidence there is, and it is a hint: outside
+  // it the worlds are simply offline, which is what an unscheduled outage
+  // looks like.
+  maintenance: {
+    windows: [{ day: 2, startHour: 10, durationHours: 24 }],
+  },
   maxRows: MAX_ROWS,
   maxBodyChars: MAX_BODY_CHARS,
   parse: parseFfxiv,

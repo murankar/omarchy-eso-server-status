@@ -37,6 +37,11 @@ import { ffxivProvider, parseFfxiv, WORLD_DC } from "../providers/Ffxiv.mjs";
 import { statuspageProvider, parseStatuspage } from "../providers/Statuspage.mjs";
 import { wowProvider } from "../providers/Wow.mjs";
 import { providers as registry, byId } from "../providers/Registry.mjs";
+import {
+  applyMaintenance,
+  inMaintenanceWindow,
+  messageSuggestsMaintenance,
+} from "../providers/Maintenance.mjs";
 
 // Resolve fixtures relative to this test file, never to process.cwd(), so the
 // suite passes no matter where it is invoked from.
@@ -1158,11 +1163,529 @@ test("the provider modules are on disk where the import paths say they are", () 
     "Statuspage.mjs",
     "Wow.mjs",
     "Registry.mjs",
+    "Maintenance.mjs",
   ]) {
     assert.ok(
       existsSync(path.join(PROVIDERS_DIR, name)),
       `missing provider module: ${name}`,
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// 13. Maintenance awareness (Chunk 4)
+//
+// The model under test: a fleet that is down while its game is being worked on
+// is probably in a maintenance window, and a fleet that is down outside it is
+// probably an outage. Both are hints, neither is a fact, and the hint must
+// never soften a real outage into a shrug.
+//
+// Every timestamp below is a fixed UTC instant, so the whole suite is
+// reproducible: nothing here reads the wall clock.
+// ---------------------------------------------------------------------------
+
+// A UTC instant as a number of seconds since the epoch.
+function at(iso) {
+  return Date.parse(iso) / 1000;
+}
+
+// The ESO maintenance window: Monday (day 1, UTC), the whole day.
+const ESO_MONDAY_12 = at("2026-12-21T12:00:00Z");
+const ESO_TUESDAY_12 = at("2026-12-22T12:00:00Z");
+
+// The FFXIV maintenance window: Tuesday (day 2, UTC) from 10:00 UTC, 24h.
+const FFXIV_TUE_1000 = at("2026-12-22T10:00:00Z");
+const FFXIV_TUE_0959 = at("2026-12-22T09:59:00Z");
+const FFXIV_WED_0959 = at("2026-12-23T09:59:00Z");
+const FFXIV_WED_1000 = at("2026-12-23T10:00:00Z");
+
+// 2026-12-21 is a Monday and 2026-12-22 a Tuesday; the tests below rely on
+// it, so it is checked rather than assumed.
+test("the fixed maintenance timestamps land on the weekdays they claim", () => {
+  assert.equal(new Date(ESO_MONDAY_12 * 1000).getUTCDay(), 1, "should be a Monday");
+  assert.equal(new Date(ESO_TUESDAY_12 * 1000).getUTCDay(), 2, "should be a Tuesday");
+  assert.equal(new Date(FFXIV_TUE_1000 * 1000).getUTCDay(), 2, "should be a Tuesday");
+  assert.equal(new Date(FFXIV_WED_1000 * 1000).getUTCDay(), 3, "should be a Wednesday");
+});
+
+// -- 13a. Normalize carries a valid hint and drops an invalid one ----------
+
+test("finalize keeps a valid hint on a problem", () => {
+  const result = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "G", state: "offline", hint: "scheduled" }],
+  });
+  assert.ok(result);
+  assert.equal(result.problems[0].hint, "scheduled");
+});
+
+test("finalize keeps the unscheduled hint too", () => {
+  const result = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "G", state: "offline", hint: "unscheduled" }],
+  });
+  assert.ok(result);
+  assert.equal(result.problems[0].hint, "unscheduled");
+});
+
+test("finalize drops an invalid hint rather than carrying it", () => {
+  for (const hint of ["nonsense", "", true, 42, null, "SCHEDULED!", "<b>"]) {
+    const result = finalize({
+      onlineCount: 0,
+      totalCount: 1,
+      problems: [{ key: "a", label: "A", group: "G", state: "offline", hint }],
+    });
+    assert.ok(result);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(result.problems[0], "hint"),
+      false,
+      `hint ${JSON.stringify(hint)} should have been dropped`,
+    );
+  }
+});
+
+test("a problem without a hint does not grow a hint field", () => {
+  const result = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "G", state: "offline" }],
+  });
+  assert.ok(result);
+  assert.deepEqual(
+    Object.keys(result.problems[0]).sort(),
+    ["group", "key", "label", "state"],
+    "the problem shape must not change when there is no hint",
+  );
+});
+
+test("finalize accepts a hint on a non-offline state and keeps it", () => {
+  const result = finalize({
+    onlineCount: 0,
+    totalCount: 1,
+    problems: [{ key: "a", label: "A", group: "G", state: "maintenance", hint: "scheduled" }],
+  });
+  assert.ok(result);
+  assert.equal(result.problems[0].state, "maintenance");
+  assert.equal(result.problems[0].hint, "scheduled");
+});
+
+// -- 13b. The maintenance windows ------------------------------------------
+
+test("ESO's window covers Monday and nothing else", () => {
+  assert.equal(inMaintenanceWindow(esoProvider, ESO_MONDAY_12), true);
+  assert.equal(inMaintenanceWindow(esoProvider, ESO_TUESDAY_12), false);
+});
+
+test("ESO's window covers the whole of Monday, hour by hour", () => {
+  for (let hour = 0; hour < 24; hour++) {
+    const stamp = at(`2026-12-21T${String(hour).padStart(2, "0")}:00:00Z`);
+    assert.equal(
+      inMaintenanceWindow(esoProvider, stamp),
+      true,
+      `Monday ${String(hour).padStart(2, "0")}:00 UTC should be inside the window`,
+    );
+  }
+  assert.equal(inMaintenanceWindow(esoProvider, at("2026-12-22T00:00:00Z")), false);
+});
+
+test("FFXIV's window opens at Tuesday 10:00 UTC and runs for 24 hours", () => {
+  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_TUE_1000), true);
+  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_TUE_0959), false);
+  // Still inside on Wednesday: the window is 24 hours long, so it crosses
+  // midnight.
+  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_WED_0959), true);
+  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_WED_1000), false);
+});
+
+test("a provider with no maintenance metadata is never inside a window", () => {
+  assert.equal(wowProvider.maintenance, undefined);
+  assert.equal(inMaintenanceWindow(wowProvider, ESO_MONDAY_12), false);
+  assert.equal(inMaintenanceWindow(wowProvider, FFXIV_TUE_1000), false);
+});
+
+test("inMaintenanceWindow is false for a missing provider or a bad timestamp", () => {
+  assert.equal(inMaintenanceWindow(null, ESO_MONDAY_12), false);
+  assert.equal(inMaintenanceWindow(undefined, ESO_MONDAY_12), false);
+  assert.equal(inMaintenanceWindow({}, ESO_MONDAY_12), false);
+  assert.equal(inMaintenanceWindow(esoProvider, NaN), false);
+  assert.equal(inMaintenanceWindow(esoProvider, "nonsense"), false);
+});
+
+// -- 13c. The message heuristic --------------------------------------------
+
+test("only a provider that asked for it reads the message", () => {
+  const result = { message: "Scheduled maintenance in progress" };
+  assert.equal(messageSuggestsMaintenance(esoProvider, result), true);
+  assert.equal(messageSuggestsMaintenance(ffxivProvider, result), false);
+  assert.equal(messageSuggestsMaintenance(wowProvider, result), false);
+});
+
+test("the message heuristic is case insensitive and catches both words", () => {
+  for (const message of [
+    "Scheduled maintenance in progress",
+    "scheduled MAINTENANCE",
+    "We are currently maintaining the servers",
+    "maintenance",
+  ]) {
+    assert.equal(
+      messageSuggestsMaintenance(esoProvider, { message }),
+      true,
+      `message ${JSON.stringify(message)} should read as maintenance`,
+    );
+  }
+});
+
+test("a message that does not mention maintenance does not", () => {
+  for (const message of [
+    "Investigating login issues",
+    "All systems operational",
+    "",
+  ]) {
+    assert.equal(
+      messageSuggestsMaintenance(esoProvider, { message }),
+      false,
+      `message ${JSON.stringify(message)} should not read as maintenance`,
+    );
+  }
+});
+
+test("the message heuristic needs a string message", () => {
+  assert.equal(messageSuggestsMaintenance(esoProvider, null), false);
+  assert.equal(messageSuggestsMaintenance(esoProvider, {}), false);
+  assert.equal(messageSuggestsMaintenance(esoProvider, { message: 42 }), false);
+});
+
+// -- 13d. applyMaintenance --------------------------------------------------
+
+test("ESO all-offline inside the window is maintenance, scheduled, orange", () => {
+  const parsed = parseEso({
+    refresh: esoPayload((d) => {
+      for (const key of Object.keys(d.servers)) d.servers[key] = false;
+    }),
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.status, "red", "the raw parse is a plain outage");
+
+  const result = applyMaintenance(parsed, esoProvider, ESO_MONDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "orange", "a maintenance window is not an incident");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 7);
+  assert.equal(result.problems.length, 7);
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "maintenance");
+    assert.equal(problem.hint, "scheduled");
+  }
+});
+
+test("ESO all-offline outside the window is offline, unscheduled, red", () => {
+  const parsed = parseEso({
+    refresh: esoPayload((d) => {
+      for (const key of Object.keys(d.servers)) d.servers[key] = false;
+    }),
+  });
+  const result = applyMaintenance(parsed, esoProvider, ESO_TUESDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "red", "an outage outside the window stays an outage");
+  assert.equal(result.problems.length, 7);
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "offline");
+    assert.equal(problem.hint, "unscheduled");
+  }
+});
+
+test("ESO one server offline inside the window is orange, scheduled", () => {
+  const parsed = parseEso({
+    refresh: esoPayload((d) => {
+      d.servers["PC-NA"] = false;
+    }),
+  });
+  const result = applyMaintenance(parsed, esoProvider, ESO_MONDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 6);
+  const problem = result.problems.find((p) => p.key === "PC-NA");
+  assert.ok(problem);
+  assert.equal(problem.state, "maintenance");
+  assert.equal(problem.hint, "scheduled");
+});
+
+test("ESO one server offline outside the window is orange, unscheduled", () => {
+  const parsed = parseEso({
+    refresh:esoPayload((d) => {
+      d.servers["PC-NA"] = false;
+    }),
+  });
+  const result = applyMaintenance(parsed, esoProvider, ESO_TUESDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  const problem = result.problems.find((p) => p.key === "PC-NA");
+  assert.ok(problem);
+  assert.equal(problem.state, "offline");
+  assert.equal(problem.hint, "unscheduled");
+});
+
+test("applyMaintenance leaves the input result untouched", () => {
+  const parsed = parseEso({
+    refresh: esoPayload((d) => {
+      d.servers["PC-NA"] = false;
+    }),
+  });
+  const before = JSON.stringify(parsed);
+  applyMaintenance(parsed, esoProvider, ESO_MONDAY_12);
+  assert.equal(JSON.stringify(parsed), before, "the input must not be mutated");
+});
+
+test("ESO's own maintenance message tags a Tuesday outage as scheduled", () => {
+  const parsed = parseEso({
+    refresh: esoPayload((d) => {
+      d.message = "Scheduled maintenance in progress";
+      for (const key of Object.keys(d.servers)) d.servers[key] = false;
+    }),
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.status, "red");
+
+  const result = applyMaintenance(parsed, esoProvider, ESO_TUESDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "orange", "the site's own message is evidence");
+  assert.equal(result.message, "Scheduled maintenance in progress");
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "maintenance");
+    assert.equal(problem.hint, "scheduled");
+  }
+});
+
+test("ESO's message about login issues does not excuse a Tuesday outage", () => {
+  const parsed = parseEso({
+    refresh: esoPayload((d) => {
+      d.message = "Investigating login issues";
+      for (const key of Object.keys(d.servers)) d.servers[key] = false;
+    }),
+  });
+  const result = applyMaintenance(parsed, esoProvider, ESO_TUESDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "red");
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "offline");
+    assert.equal(problem.hint, "unscheduled");
+  }
+});
+
+test("FFXIV's message is never read, because it publishes none", () => {
+  const parsed = parseFfxiv({
+    current: ffxivPayload((d) => {
+      for (const key of Object.keys(d)) d[key] = 0;
+    }),
+  });
+  assert.ok(parsed);
+  // Wednesday 10:00 UTC is outside FFXIV's window, and the reading carries
+  // no message of its own, so nothing can excuse the outage.
+  const result = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_1000);
+  assert.ok(result);
+  assert.equal(result.status, "red", "FFXIV has no message to corroborate anything");
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "offline");
+    assert.equal(problem.hint, "unscheduled");
+  }
+});
+
+// -- 13e. FFXIV -------------------------------------------------------------
+
+test("FFXIV all-worlds-offline inside the window is maintenance, orange", () => {
+  const parsed = parseFfxiv({
+    current: ffxivPayload((d) => {
+      for (const key of Object.keys(d)) d[key] = 0;
+    }),
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.status, "red");
+
+  const result = applyMaintenance(parsed, ffxivProvider, FFXIV_TUE_1000);
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 85);
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "maintenance");
+    assert.equal(problem.hint, "scheduled");
+  }
+});
+
+test("FFXIV all-worlds-offline outside the window is offline, red", () => {
+  const parsed = parseFfxiv({
+    current: ffxivPayload((d) => {
+      for (const key of Object.keys(d)) d[key] = 0;
+    }),
+  });
+  const result = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_1000);
+  assert.ok(result);
+  assert.equal(result.status, "red");
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "offline");
+    assert.equal(problem.hint, "unscheduled");
+  }
+});
+
+test("FFXIV still inside the window on Wednesday 09:59 UTC", () => {
+  const parsed = parseFfxiv({
+    current: ffxivPayload((d) => {
+      for (const key of Object.keys(d)) d[key] = 0;
+    }),
+  });
+  const result = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_0959);
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "maintenance");
+    assert.equal(problem.hint, "scheduled");
+  }
+});
+
+test("FFXIV a failed gate is hinted too, when it is offline", () => {
+  const parsed = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify({ status: 0 }),
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.problems.length, 1);
+
+  const inside = applyMaintenance(parsed, ffxivProvider, FFXIV_TUE_1000);
+  assert.ok(inside);
+  assert.equal(inside.problems[0].key, "gate");
+  assert.equal(inside.problems[0].state, "maintenance");
+  assert.equal(inside.problems[0].hint, "scheduled");
+
+  const outside = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_1000);
+  assert.ok(outside);
+  assert.equal(outside.problems[0].state, "offline");
+  assert.equal(outside.problems[0].hint, "unscheduled");
+});
+
+test("FFXIV one world offline inside the window is orange, scheduled", () => {
+  const parsed = parseFfxiv({
+    current: ffxivPayload((d) => {
+      d.Gilgamesh = 3;
+    }),
+  });
+  const result = applyMaintenance(parsed, ffxivProvider, FFXIV_TUE_1000);
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 84);
+  const problem = result.problems.find((p) => p.key === "Gilgamesh");
+  assert.ok(problem);
+  assert.equal(problem.state, "maintenance");
+  assert.equal(problem.hint, "scheduled");
+});
+
+// -- 13f. Providers that are left alone -------------------------------------
+
+test("WoW's under_maintenance and offline rows get no hint", () => {
+  const maintenance = wowProvider.parse(
+    wowPayloads((c) => {
+      c.components[0].status = "under_maintenance";
+    }),
+  );
+  assert.ok(maintenance);
+  const result = applyMaintenance(maintenance, wowProvider, ESO_MONDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.problems[0].state, "maintenance");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(result.problems[0], "hint"),
+    false,
+    "WoW has no maintenance metadata, so no hint may be added",
+  );
+
+  const outage = wowProvider.parse(
+    wowPayloads((c) => {
+      c.components[0].status = "partial_outage";
+    }),
+  );
+  const outageResult = applyMaintenance(outage, wowProvider, ESO_MONDAY_12);
+  assert.ok(outageResult);
+  assert.equal(outageResult.status, "red");
+  assert.equal(outageResult.problems[0].state, "offline");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(outageResult.problems[0], "hint"),
+    false,
+    "WoW has no maintenance metadata, so no hint may be added",
+  );
+});
+
+test("a green reading is returned unchanged", () => {
+  const parsed = parseEso({ refresh: esoPayload() });
+  assert.ok(parsed);
+  const result = applyMaintenance(parsed, esoProvider, ESO_MONDAY_12);
+  assert.ok(result);
+  assert.equal(result.status, "green");
+  assert.deepEqual(result.problems, []);
+});
+
+test("a reading with no problems is returned unchanged", () => {
+  const parsed = parseFfxiv({ current: ffxivPayload() });
+  assert.ok(parsed);
+  const result = applyMaintenance(parsed, ffxivProvider, FFXIV_TUE_1000);
+  assert.deepEqual(result.problems, []);
+});
+
+test("applyMaintenance returns a bad result or a missing provider unchanged", () => {
+  const parsed = parseEso({ refresh: esoPayload() });
+  assert.equal(applyMaintenance(null, esoProvider, ESO_MONDAY_12), null);
+  assert.equal(applyMaintenance(undefined, esoProvider, ESO_MONDAY_12), undefined);
+  assert.equal(applyMaintenance(parsed, null, ESO_MONDAY_12), parsed);
+  assert.equal(applyMaintenance(parsed, undefined, ESO_MONDAY_12), parsed);
+  assert.equal(applyMaintenance(parsed, {}, ESO_MONDAY_12), parsed);
+});
+
+// -- 13g. The provider metadata --------------------------------------------
+
+test("ESO publishes a Monday maintenance window", () => {
+  assert.ok(esoProvider.maintenance);
+  assert.equal(esoProvider.maintenance.messageHints, true);
+  assert.equal(esoProvider.maintenance.windows.length, 1);
+  const window = esoProvider.maintenance.windows[0];
+  assert.equal(window.day, 1, "Monday is day 1, counting Sunday as 0");
+  assert.equal(window.startHour, 0);
+  assert.equal(window.durationHours, 24);
+});
+
+test("FFXIV publishes a Tuesday 10:00 UTC window of 24 hours", () => {
+  assert.ok(ffxivProvider.maintenance);
+  assert.equal(ffxivProvider.maintenance.messageHints, undefined);
+  assert.equal(ffxivProvider.maintenance.windows.length, 1);
+  const window = ffxivProvider.maintenance.windows[0];
+  assert.equal(window.day, 2, "Tuesday is day 2, counting Sunday as 0");
+  assert.equal(window.startHour, 10, "02:00 PST is 10:00 UTC");
+  assert.equal(window.durationHours, 24);
+});
+
+test("WoW publishes no maintenance metadata", () => {
+  assert.equal(wowProvider.maintenance, undefined);
+});
+
+// -- 13h. The parsers stay pure ---------------------------------------------
+
+test("the ESO parse is not affected by the clock", () => {
+  const payload = esoPayload((d) => {
+    for (const key of Object.keys(d.servers)) d.servers[key] = false;
+  });
+  const first = parseEso({ refresh: payload });
+  const second = parseEso({ refresh: payload });
+  assert.deepEqual(first, second);
+  assert.equal(first.status, "red", "the parser alone never says maintenance");
+});
+
+test("the FFXIV parse is not affected by the clock", () => {
+  const payload = ffxivPayload((d) => {
+    for (const key of Object.keys(d)) d[key] = 0;
+  });
+  const first = parseFfxiv({ current: payload });
+  const second = parseFfxiv({ current: payload });
+  assert.deepEqual(first, second);
+  assert.equal(first.status, "red");
 });
 

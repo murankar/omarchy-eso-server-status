@@ -202,6 +202,20 @@ export var esoProvider = {
       headers: ["X-Requested-With: XMLHttpRequest", "Accept: application/json"],
     },
   ],
+  // When the fleet is usually down.
+  //
+  // ESO runs its weekly maintenance on Mondays (day 1, UTC) and the window
+  // runs the whole day. A rare mid-week outage is *not* covered by this, so
+  // it keeps saying "offline" -- the window is a hint, not a blanket excuse
+  // for every red the fleet ever shows.
+  //
+  // The message field carries the same idea: the site posts a maintenance
+  // notice there, so a message that mentions maintenance is a second, and
+  // often clearer, piece of evidence.
+  maintenance: {
+    windows: [{ day: 1, startHour: 0, durationHours: 24 }],
+    messageHints: true,
+  },
   maxRows: MAX_ROWS,
   maxBodyChars: MAX_BODY_CHARS,
   parse: parseEso,
