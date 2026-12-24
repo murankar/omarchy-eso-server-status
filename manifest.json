@@ -23,9 +23,12 @@
       "paused": false,
       "healthyInterval": 300,
       "alertInterval": 60,
+      "notifyOutage": true,
       "notifyRecovery": true,
+      "colorizeIcon": true,
+      "hideGamesTabWhenSingle": false,
       "detail": false,
-      "mutedServers": []
+      "watchedGames": ["eso"]
     },
     "schema": [
       {
@@ -47,6 +50,21 @@
         "key": "notifyRecovery",
         "type": "boolean",
         "label": "Notify when all servers come back online"
+      },
+      {
+        "key": "notifyOutage",
+        "type": "boolean",
+        "label": "Notify when a monitored server goes down"
+      },
+      {
+        "key": "colorizeIcon",
+        "type": "boolean",
+        "label": "Colour the bar icon by the current status"
+      },
+      {
+        "key": "hideGamesTabWhenSingle",
+        "type": "boolean",
+        "label": "Hide the Games tab while only one game is monitored"
       },
       {
         "key": "detail",

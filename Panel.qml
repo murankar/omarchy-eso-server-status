@@ -6,14 +6,21 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Theme.js" as Theme
-import "Servers.js" as Servers
+import "providers/Registry.mjs" as Registry
 
-// The popout listing every server with its own status colour.
+// The popout panel for the Game Server Status plugin.
 //
 // This panel is pure view: it performs no I/O and never contacts the network.
 // All state arrives by injection from the bar widget, which reads it from the
 // single shared service. That keeps the request count independent of how many
 // panels are open.
+//
+// Three tabs:
+//
+//   Servers  a problems-only monitor: the games being watched, and under each
+//            of them only the servers that are currently reporting something.
+//   Games    the selector: which games are watched at all.
+//   Settings the poll controls.
 //
 // The colours are resolved from the active theme by measured hue for the same
 // reason the bar glyph is: several stock themes ship a mismapped `green`.
@@ -62,37 +69,107 @@ Panel {
   // the bar that cannot be summoned from a hotkey or script.
   ipcTarget: "murankar.eso-server-status"
 
-  readonly property var servers: service && service.serverList ? service.serverList : []
+  // -------------------------------------------------------------------------
+  // Providers
+  // -------------------------------------------------------------------------
 
-  // The same rows in panel order: NA, then EU, then the public test server,
-  // each group alphabetical by display name. Sorted on a copy so the service's
-  // list stays in whatever order the site sent it.
-  readonly property var orderedServers: {
-    var rows = root.servers.slice()
-    rows.sort(Servers.compare)
-    return rows
-  }
+  // The registry's providers, in registry order. The service owns the same
+  // list; the registry is the fallback for the moment before the service has
+  // been injected (or when it is absent entirely, e.g. in a preview).
+  readonly property var providers: (service && service.providers)
+    ? service.providers
+    : Registry.providers
 
-  // What the repeater actually walks: a heading per region, then its servers.
-  // Built here rather than with nested repeaters so one delegate draws both,
-  // and so a group heading cannot end up separated from its rows.
-  readonly property var serverRows: {
+  // The per-provider state map, read straight off the service.
+  //
+  // Read as `service.providerStates[id]` and never through a helper: a
+  // function call is not a binding dependency, so a binding that went
+  // through such a helper would never re-evaluate when the map changes.
+  readonly property var providerStates: (service && service.providerStates)
+    ? service.providerStates
+    : ({})
+  readonly property var states: root.providerStates
+
+  // The watched game ids, as provider ids.
+  //
+  // Duck-typed, never Array.isArray(). The list crosses a JS realm boundary
+  // on its way in from the shell, and isArray answers false for a real array.
+  // A string is explicitly malformed rather than duck-typed: it has a numeric
+  // length, so the duck-typed read would treat "eso" as the three characters
+  // "e", "s" and "o" and watch nothing at all.
+  readonly property var watchedIds: {
+    var raw = (service && service.settings && service.settings.watchedGames !== undefined)
+      ? service.settings.watchedGames
+      : (root.settings ? root.settings.watchedGames : undefined)
+    if (raw === undefined || raw === null) return ["eso"]
+    if (typeof raw === "string") return ["eso"]
+    if (typeof raw.length !== "number") return ["eso"]
+
+    var wanted = Object.create(null)
+    for (var i = 0; i < raw.length; i++) wanted[String(raw[i])] = true
+
+    // Registry order, not setting order: the order the user wrote is not a
+    // meaningful order, and the registry order is the one the panel shows.
     var out = []
-    var group = null
-    for (var i = 0; i < root.orderedServers.length; i++) {
-      var server = root.orderedServers[i]
-      var region = Servers.region(server.name)
-      if (region !== group) {
-        group = region
-        // A name carrying no region gets no heading: there is nothing to
-        // group it under, and an empty band above it would just be noise.
-        if (region !== "")
-          out.push({ heading: true, label: Servers.groupLabel(region) })
-      }
-      out.push({ heading: false, server: server, label: Servers.label(server.name) })
+    for (var p = 0; p < root.providers.length; p++) {
+      var id = root.providers[p].id
+      if (wanted[id] === true) out.push(id)
     }
     return out
   }
+
+  readonly property var watchedSet: {
+    var set = Object.create(null)
+    var list = root.watchedIds
+    for (var i = 0; i < list.length; i++) set[list[i]] = true
+    return set
+  }
+
+  function isWatched(id) {
+    return root.watchedSet[String(id === undefined || id === null ? "" : id)] === true
+  }
+
+  // The watched ids as they are stored, read from the service's copy when
+  // there is one. The service copy is authoritative for the same reason
+  // setSetting seeds from it: this panel's own copy can be a write behind,
+  // and toggling off a stale list would put a game back on that another
+  // panel had just switched off.
+  function storedWatchedIds() {
+    var raw = (service && service.settings) ? service.settings.watchedGames : undefined
+    if (raw === undefined || raw === null) raw = root.settings ? root.settings.watchedGames : undefined
+    if (raw === undefined || raw === null) return ["eso"]
+    if (typeof raw === "string") return ["eso"]
+    if (typeof raw.length !== "number") return ["eso"]
+    var ids = []
+    for (var i = 0; i < raw.length; i++) ids.push(String(raw[i]))
+    return ids
+  }
+
+  // Turn a game on or off.
+  //
+  // Copy before editing. The stored array is the same object the service
+  // holds and, in a binding, the one QML compares references on -- splicing
+  // it in place would rewrite the stored value and never notify anything.
+  function toggleWatched(id) {
+    var key = String(id)
+    var list = root.storedWatchedIds()
+    var index = -1
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] === key) { index = i; break }
+    }
+    if (index === -1) list.push(key)
+    else list.splice(index, 1)
+
+    // Registry order, so the stored list reads in the order the panel shows.
+    var wanted = Object.create(null)
+    for (var w = 0; w < list.length; w++) wanted[list[w]] = true
+    var ordered = []
+    for (var p = 0; p < root.providers.length; p++) {
+      if (wanted[root.providers[p].id] === true) ordered.push(root.providers[p].id)
+    }
+    root.setSetting("watchedGames", ordered)
+  }
+
   readonly property int onlineCount: service ? service.onlineCount : -1
   readonly property int totalCount: service ? service.totalCount : 0
   readonly property bool stale: service ? service.stale : false
@@ -101,21 +178,60 @@ Panel {
   // gates the polls rather than just what is in the settings object.
   readonly property bool paused: service ? service.paused : root.boolSetting("paused", false)
 
-  // True when at least one server currently listed is muted. Derived from the
-  // live rows rather than from the stored list, so a name the site has since
-  // dropped does not keep the panel talking about a selection it cannot show.
-  readonly property bool anyMuted: {
-    for (var i = 0; i < root.servers.length; i++)
-      if (root.isMuted(root.servers[i].name)) return true
+  // -------------------------------------------------------------------------
+  // Tabs
+  // -------------------------------------------------------------------------
+
+  // All three tabs, always defined. Whether the Games tab is *shown* is a
+  // separate question, answered by visibleTabs below.
+  readonly property var allTabs: [
+    { key: "servers", label: "Servers" },
+    { key: "games", label: "Games" },
+    { key: "settings", label: "Settings" },
+  ]
+
+  // The tabs actually drawn.
+  //
+  // The Games tab is the selector, and a selector for one choice is noise: a
+  // user who watches exactly one game has nothing to choose. When they ask
+  // for that -- and exactly one game is watched -- the tab is dropped.
+  //
+  // Exactly one, and not "at most one": with nothing watched the Games tab
+  // is the only way to turn a game on, and the empty state points at it
+  // ("Enable a game in the Games tab."). Hiding it there would point the
+  // user at a tab that is not there.
+  readonly property var visibleTabs: {
+    var out = []
+    var hideSingle = root.boolSetting("hideGamesTabWhenSingle", false)
+    var single = root.watchedIds.length === 1
+    for (var i = 0; i < root.allTabs.length; i++) {
+      var tab = root.allTabs[i]
+      if (tab.key === "games" && hideSingle && single) continue
+      out.push(tab)
+    }
+    return out
+  }
+
+  // The selected tab, by key rather than by index: the Games tab can come
+  // and go, and an index would silently mean a different tab after that.
+  property string activeTab: "servers"
+
+  // A tab that is no longer shown cannot stay selected.
+  onVisibleTabsChanged: {
+    if (!root.tabVisible(root.activeTab)) root.activeTab = "servers"
+  }
+
+  function tabVisible(key) {
+    var list = root.visibleTabs
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].key === key) return true
+    }
     return false
   }
 
-  // Left click used to open the site, so the poll settings had nowhere to live
-  // except a hand-edited shell.json. They get a tab now.
-  property int tab: 0
-
-
-  readonly property var tabs: ["Servers", "Settings"]
+  // -------------------------------------------------------------------------
+  // Settings helpers
+  // -------------------------------------------------------------------------
 
   function intSetting(name, fallback) {
     var raw = root.settings ? root.settings[name] : undefined
@@ -135,8 +251,8 @@ Panel {
   // restart is needed.
   //
   // The write is seeded from the service's settings rather than this panel's
-  // own copy. More than one panel instance can be alive at once — the bar
-  // keeps a hidden one loaded next to the one in the popout — and only the
+  // own copy. More than one panel instance can be alive at once -- the bar
+  // keeps a hidden one loaded next to the one in the popout -- and only the
   // service is updated by every write. Seeding from a stale instance would hand
   // a later edit back an older entry and quietly drop an earlier one.
   // Overrides the base implementation, which passes the panel itself to the bar.
@@ -210,8 +326,8 @@ Panel {
     (!!healthyField.field && healthyField.field.activeFocus)
     || (!!alertField.field && alertField.field.activeFocus)
 
-  // Backstop for a value typed and then abandoned by closing the panel while the
-  // field kept focus: closing drops activeFocus, which reaches flushInterval
+  // Backstop for a value typed and then abandoned by closing the panel while
+  // the field kept focus: closing drops activeFocus, which reaches flushInterval
   // through the handlers below, and this catches anything that slips past.
   onOpenedChanged: if (!root.opened) flushInterval()
 
@@ -232,76 +348,117 @@ Panel {
     onTriggered: root.flushInterval()
   }
 
-  // The server names the user has switched off, straight out of the settings
-  // object the service also reads, so a row's switch and the glyph's verdict
-  // can never disagree about who is muted.
+  // -------------------------------------------------------------------------
+  // Problem rows (Servers tab)
+  // -------------------------------------------------------------------------
+
+  // The rows the Servers tab shows: one heading per watched game that has
+  // problems, then a heading per group, then the problem rows themselves.
   //
-  // Duck-typed, never Array.isArray(), for the reason given in Service.qml: the
-  // array crosses a JS realm boundary on its way in from the shell, and isArray
-  // answers false for a real array. The two copies of this guard have to agree
-  // or a switch stops matching its own row.
-  function mutedList() {
-    var raw = root.settings ? root.settings.mutedServers : undefined
-    if (!raw || typeof raw.length !== "number") return []
-    var names = []
-    for (var i = 0; i < raw.length; i++) names.push(String(raw[i]))
-    return names
+  // Built as one flat list rather than nested repeaters so one delegate draws
+  // both, and so a group heading cannot end up separated from its rows.
+  readonly property var problemRows: {
+    var out = []
+    var watched = root.watchedSet
+    var states = root.states
+
+    for (var p = 0; p < root.providers.length; p++) {
+      var provider = root.providers[p]
+      if (!provider) continue
+      if (watched[provider.id] !== true) continue
+
+      var state = states[provider.id]
+      if (!state || !state.result) continue
+      var problems = state.result.problems
+      if (!problems || typeof problems.length !== "number" || problems.length === 0) continue
+
+      // The game heading. Every problem of this game sits under it.
+      out.push({
+        kind: "game",
+        label: String(provider.name || provider.id),
+        providerId: provider.id,
+        siteUrl: String(provider.siteUrl || ""),
+      })
+
+      // The group headings, in first-seen order; the rows keep the provider's
+      // own order within a group.
+      var groupOrder = []
+      var groups = Object.create(null)
+      for (var i = 0; i < problems.length; i++) {
+        var problem = problems[i]
+        if (!problem) continue
+        var group = String(problem.group === undefined || problem.group === null ? "" : problem.group)
+        if (!(group in groups)) {
+          groups[group] = []
+          groupOrder.push(group)
+        }
+        groups[group].push(problem)
+      }
+
+      for (var g = 0; g < groupOrder.length; g++) {
+        var groupName = groupOrder[g]
+        var rows = groups[groupName]
+
+        // A group whose name is the game's own name would print the same
+        // heading twice in a row (WoW's group is "World of Warcraft"). The
+        // game's heading already says it, so the group heading is dropped.
+        // An empty group gets no heading either: there is nothing to group
+        // under, and an empty band above the row would just be noise.
+        var duplicate = groupName !== ""
+          && (groupName === String(provider.name || "")
+            || groupName === String(provider.shortName || "")
+            || groupName === String(provider.id || ""))
+
+        if (groupName !== "" && !duplicate) {
+          out.push({
+            kind: "group",
+            label: groupName,
+            providerId: provider.id,
+            siteUrl: String(provider.siteUrl || ""),
+          })
+        }
+
+        for (var r = 0; r < rows.length; r++) {
+          var entry = rows[r]
+          out.push({
+            kind: "problem",
+            label: String(entry.label === undefined ? "" : entry.label),
+            state: String(entry.state === undefined ? "unknown" : entry.state),
+            providerId: provider.id,
+            siteUrl: String(provider.siteUrl || ""),
+          })
+        }
+      }
+    }
+    return out
   }
 
-  // The list the next write is built from. The service copy is authoritative
-  // for the same reason setSetting seeds from it: this instance's own settings
-  // can be a write behind, and toggling off a stale list would put a server
-  // back on that another panel had just switched off.
-  function storedMutedList() {
-    var raw = root.service && root.service.settings ? root.service.settings.mutedServers : undefined
-    if (!raw && root.settings) raw = root.settings.mutedServers
-    if (!raw || typeof raw.length !== "number") return []
-    var names = []
-    for (var i = 0; i < raw.length; i++) names.push(String(raw[i]))
-    return names
+  // -------------------------------------------------------------------------
+  // Game rows (Games tab)
+  // -------------------------------------------------------------------------
+
+  readonly property var gameRows: {
+    var out = []
+    for (var i = 0; i < root.providers.length; i++) {
+      var provider = root.providers[i]
+      if (!provider) continue
+      var state = root.states[provider.id]
+      out.push({
+        id: String(provider.id),
+        name: String(provider.name || provider.id),
+        shortName: String(provider.shortName || provider.id),
+        icon: String(provider.icon || ""),
+        siteUrl: String(provider.siteUrl || ""),
+        watched: root.watchedSet[provider.id] === true,
+        state: state ? state : null,
+      })
+    }
+    return out
   }
 
-  // Muted names as a lookup, built once per settings change rather than rebuilt
-  // on every call. isMuted() is read twice by every row delegate and once more
-  // per row by anyMuted, so building the array inside it made a poll cost
-  // O(rows x muted) *allocations* on the UI thread -- the same shape of problem
-  // as an unbounded fleet, just smaller.
-  //
-  // A null prototype, so a server the endpoint chose to call "constructor" or
-  // "__proto__" cannot reach Object.prototype and read as muted. The `=== true`
-  // test is kept for the same reason: it is the only value that counts.
-  readonly property var mutedLookup: {
-    var lookup = Object.create(null)
-    var names = root.mutedList()
-    for (var i = 0; i < names.length; i++) lookup[names[i]] = true
-    return lookup
-  }
-
-  // Read per row rather than carried on the polled server list, so a switch
-  // moves the instant it is clicked instead of a poll later. The poll it waits
-  // for only has to catch the counts and the verdict up.
-  function isMuted(name) {
-    return root.mutedLookup[name] === true
-  }
-
-  // Copy before editing. The stored array is the same object the service holds
-  // and, in a binding, the one QML compares references on -- splicing it in
-  // place would rewrite the stored value and never notify anything.
-  //
-  // The refresh is forced for the same reason resuming from a pause forces
-  // one: the glyph is currently showing a verdict computed over a set the user
-  // has just changed, and leaving that on screen until the interval expires
-  // would mean showing a fleet the plugin has stopped watching. Mid-poll the
-  // service ignores this and the next poll settles it anyway.
-  function toggleMonitored(name) {
-    var list = root.storedMutedList()
-    var index = list.indexOf(name)
-    if (index === -1) list.push(name)
-    else list.splice(index, 1)
-    root.setSetting("mutedServers", list)
-    if (root.service) root.service.lastPollAt = 0
-  }
-
+  // -------------------------------------------------------------------------
+  // Colours
+  // -------------------------------------------------------------------------
 
   FileView {
     id: paletteFile
@@ -319,47 +476,141 @@ Panel {
   readonly property color redColor: Theme.pick(palette,
     ["red", "bright_red", "color1", "color9", "color88"], "red", "#dc3545")
 
+  readonly property color dimmed: Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.45)
+
+  // The colour for a problem row.
+  //
   // A server with reported problems reads amber, not red: it is still up.
   //
-  // Muted is checked first and is the only case that claims nothing at all.
-  // Paused is checked before stale and deliberately takes the server name's
-  // own colour. A coloured dot beside the word "paused" would be a state claim
-  // the panel has withdrawn, so the whole row goes neutral: dot, status and
-  // name all in contentForeground. Nothing on screen can then be misread as live.
-  function colorForState(state, muted) {
-    if (muted) return root.dimmed
+  // Paused and stale are checked first and are the only cases that claim
+  // nothing at all. A coloured dot beside the word "paused" would be a state
+  // claim the panel has withdrawn, so the whole row goes neutral. Nothing on
+  // screen can then be misread as live.
+  function colorForState(state) {
     if (root.paused) return contentForeground
     if (root.stale) return root.dimmed
-    if (state === "online") return root.greenColor
+    if (state === "offline") return root.redColor
     if (state === "issues") return root.orangeColor
-    return root.redColor
+    if (state === "maintenance") return root.orangeColor
+    return root.dimmed
+  }
+
+  // The right-hand text for a problem row. The wording is the service's own:
+  // offline, ongoing issues, maintenance, unknown.
+  //
+  // Paused and stale are checked before the state itself, exactly as the
+  // colour is. A row that says "offline" while the panel says the polling is
+  // paused or the status is unavailable would claim a live reading the panel
+  // has withdrawn -- so the row says "paused" or "unknown" instead, and the
+  // two always agree.
+  function textForState(state) {
+    if (root.paused) return "paused"
+    if (root.stale) return "unknown"
+    if (state === "offline") return "offline"
+    if (state === "issues") return "ongoing issues"
+    if (state === "maintenance") return "maintenance"
+    return "unknown"
+  }
+
+  // The colour for a game's overall state.
+  //
+  // Neutral whenever the panel cannot make a live claim: not watched, no
+  // reading yet, stale, failed or paused. A green dot next to "not monitored"
+  // would be a claim about something that is not being looked at.
+  function colorForGame(game) {
+    if (!game) return root.dimmed
+    if (!game.watched) return root.dimmed
+    if (root.paused) return contentForeground
+    var state = game.state
+    if (!state || !state.result) return root.dimmed
+    if (state.failed || state.overdue) return root.dimmed
+    var status = state.result.status
+    if (status === "green") return root.greenColor
+    if (status === "red") return root.redColor
+    if (status === "orange") return root.orangeColor
+    return root.dimmed
+  }
+
+  // The one-line state of a game.
+  function gameStateText(game) {
+    if (!game) return ""
+    if (!game.watched) return "Not monitored"
+    if (root.paused) return "Polling paused"
+
+    var state = game.state
+    if (!state || !state.result) {
+      if (state && state.failed) return "Could not reach status feed"
+      return "Waiting for first update"
+    }
+    if (state.failed || state.overdue) return "Status unavailable"
+
+    var result = state.result
+    var total = Number(result.totalCount) || 0
+    var online = Number(result.onlineCount) || 0
+    var serverWord = total === 1 ? "server" : "servers"
+
+    if (result.status === "green") return "All " + total + " " + serverWord + " online"
+    if (result.status === "red") return "All " + total + " " + serverWord + " offline"
+    return online + " of " + total + " " + serverWord + " online"
   }
 
   // The panel never claims a freshness it does not have. A failed poll and a
   // paused poll both mean the counts below are last-known rather than current,
   // so both are said out loud instead of being shown as a live reading.
-  // Muting every server is the same kind of claim to refuse: the poll worked,
-  // and the answer is that nothing is being watched.
   function subtitle() {
-    if (root.onlineCount < 0)
-      return root.hasReading ? "No servers monitored" : "Waiting for first update"
-    var counts = root.onlineCount + " of " + root.totalCount
-      + (root.anyMuted ? " monitored" : "") + " servers online"
-    if (root.paused) return "Polling paused - " + counts
-    if (root.stale) return "Could not reach esoserverstatus.net"
-    return counts
+    if (root.watchedIds.length === 0) return "No games monitored"
+    if (root.paused) {
+      if (root.onlineCount < 0) return "Polling paused"
+      return "Polling paused - " + root.onlineCount + " of " + root.totalCount + " servers online"
+    }
+    if (root.onlineCount < 0) {
+      if (root.stale) return "Status unavailable"
+      return "Waiting for first update"
+    }
+    if (root.stale) return "Status unavailable - last known: "
+      + root.onlineCount + " of " + root.totalCount + " servers online"
+    return root.onlineCount + " of " + root.totalCount + " servers online"
   }
 
-  function textForState(state, muted) {
-    if (muted) return "muted"
-    if (root.paused) return "paused"
-    if (root.stale) return "unknown"
-    if (state === "online") return "online"
-    if (state === "issues") return "ongoing issues"
-    return "offline"
+  // What the Servers tab says when there is no problem to show.
+  //
+  // Every branch refuses to claim more than it knows. A failed poll is never
+  // reported as "all online", and a paused panel says so rather than showing
+  // the last known reading as if it were current.
+  //
+  // "All monitored servers online" is only said when EVERY watched game has
+  // landed a reading. One green game next to another that has not reported
+  // yet is not "all online" -- the second game is simply unknown, and the
+  // panel does not know what it would have said.
+  function emptyServersText() {
+    if (root.watchedIds.length === 0) return "No games monitored"
+    if (root.paused) return "Polling paused"
+
+    // A watched game with no reading yet. The panel cannot say anything
+    // about it, so it cannot say everything is fine.
+    var states = root.states
+    for (var i = 0; i < root.watchedIds.length; i++) {
+      var state = states[root.watchedIds[i]]
+      if (!state || !state.hasReading || !state.result) {
+        // A stale panel with no reading has no last known reading to report
+        // either, so it says so rather than inventing one.
+        if (root.stale) return "Status unavailable"
+        return "Waiting for first update"
+      }
+    }
+
+    // Every watched game has a reading and none of them has a problem, so
+    // the last known reading was all online. When the panel is stale, that
+    // reading is last known rather than current, and says so.
+    if (root.stale) return "Status unavailable - last known reading was all online"
+    return "All monitored servers online"
   }
 
-  readonly property color dimmed: Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.45)
+  // The hint under the "no games monitored" message.
+  function emptyServersHint() {
+    if (root.watchedIds.length === 0) return "Enable a game in the Games tab."
+    return ""
+  }
 
   KeyboardPanel {
     id: panel
@@ -371,8 +622,6 @@ Panel {
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(300))
     contentHeight: panel.fittedContentHeight(body.implicitHeight)
-
-
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -395,7 +644,8 @@ Panel {
         spacing: Style.space(2)
 
         Text {
-          text: "ESO Server Status"
+          text: "Game Server Status"
+          textFormat: Text.PlainText
           color: contentForeground
           font.family: Style.fontFamily
           font.pixelSize: Style.font.title
@@ -404,10 +654,11 @@ Panel {
 
         Text {
           text: root.subtitle()
+          textFormat: Text.PlainText
           // Accent when the count is a real reading, dimmed when it is not:
           // a stale or paused fleet has no count worth drawing attention to,
-          // and tinting "could not reach esoserverstatus.net" would dress a
-          // failure up as a result.
+          // and tinting "status unavailable" would dress a failure up as a
+          // result.
           color: (root.stale || root.paused || root.onlineCount < 0)
             ? Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.65)
             : Commons.Color.accent
@@ -429,33 +680,29 @@ Panel {
         width: parent.width
         spacing: Style.space(6)
 
-        readonly property int count: root.tabs.length
-        readonly property real cellWidth: (width - spacing * (count - 1)) / count
+        readonly property int count: root.visibleTabs.length
+        readonly property real cellWidth: count > 0
+          ? (width - spacing * (count - 1)) / count
+          : width
 
-        Button {
-          text: root.tabs[0]
-          width: tabRow.cellWidth
-          active: root.tab === 0
-          bordered: true
-          foreground: contentForeground
-          fontFamily: Style.fontFamily
-          fontSize: Style.font.bodySmall
-          horizontalPadding: Style.spacing.controlPaddingX
-          verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
-          onClicked: root.tab = 0
-        }
+        Repeater {
+          model: root.visibleTabs
 
-        Button {
-          text: root.tabs[1]
-          width: tabRow.cellWidth
-          active: root.tab === 1
-          bordered: true
-          foreground: contentForeground
-          fontFamily: Style.fontFamily
-          fontSize: Style.font.bodySmall
-          horizontalPadding: Style.spacing.controlPaddingX
-          verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
-          onClicked: root.tab = 1
+          delegate: Button {
+            required property var modelData
+            required property int index
+
+            text: modelData.label
+            width: tabRow.cellWidth
+            active: root.activeTab === modelData.key
+            bordered: true
+            foreground: contentForeground
+            fontFamily: Style.fontFamily
+            fontSize: Style.font.bodySmall
+            horizontalPadding: Style.spacing.controlPaddingX
+            verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
+            onClicked: root.activeTab = modelData.key
+          }
         }
       }
 
@@ -464,391 +711,558 @@ Panel {
         foreground: contentForeground
       }
 
-      Column {
-        id: serversTab
+      // The scrollable body of the active tab.
+      //
+      // A fleet can report far more problems than fit on a screen -- FFXIV has
+      // 85 worlds -- so the content area is capped and scrolls, while the
+      // header, the tab row and the version footer stay put. The cap is the
+      // same one the stock panels use, so the card never grows past the
+      // screen.
+      Flickable {
+        id: tabScroll
         width: parent.width
-        spacing: Style.space(10)
-        visible: root.tab === 0
+        height: Math.min(contentHeight, Style.space(560))
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
 
-        // One row per server, coloured by its own state rather than the fleet's.
-        //
-        // The trailing switch is the row's own control, so the row owns the
-        // click and the switch is marked non-interactive: one input, one place
-        // that flips a server. Hover fill matches the site link below, so the
-        // clickable half of the tab looks the same in both places.
-        Repeater {
-          model: root.serverRows
+        // A Flickable takes its content height from the content item's
+        // *height*, not from its implicitHeight, and a Column has no height
+        // of its own. So the height is bound to the implicit height here;
+        // without it the content would measure as zero tall and the tab
+        // would render empty.
+        contentHeight: tabContent.implicitHeight
 
-          delegate: Rectangle {
-            id: serverRow
-            required property var modelData
-            required property int index
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-            readonly property bool heading: modelData.heading === true
-            readonly property bool muted: !serverRow.heading
-              && root.isMuted(modelData.server.name)
-            // A heading row carries no server, so its state reads as absent.
-            // Every binding below uses this instead of reaching into
-            // modelData.server directly: an undefined read is a QML error on
-            // every heading, and errors on rows nobody is looking at still
-            // fill the journal.
-            readonly property string rowState: serverRow.heading
-              ? "" : modelData.server.state
+        Column {
+          id: tabContent
+          width: tabScroll.width
+          height: tabContent.implicitHeight
+          spacing: Style.space(10)
 
-            // Server rows sit inside their region's heading rather than
-            // beside it, so the grouping reads as nesting instead of as two
-            // columns that happen to line up. Roughly four spaces at the body
-            // size, and on the theme's spacing scale so a roomier theme gets a
-            // roomier indent. Headings keep the flush-left edge they already
-            // had: they are the thing being indented away from.
-            readonly property int indent: serverRow.heading ? 0 : Style.space(14)
+          // ---- Servers tab ----
+          Column {
+            id: serversTab
+            width: parent.width
+            spacing: Style.space(4)
+            visible: root.activeTab === "servers"
 
-            width: serversTab.width
-            // A heading is a label for the rows under it, so it is shorter
-            // than a row and the column's own spacing gives it the air.
-            height: serverRow.heading ? Style.space(16) : Style.space(30)
-            radius: Style.cornerRadius
-            color: !serverRow.heading && rowHover.hovered
-              ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
-              : "transparent"
-
-            // Only a server row is clickable: a heading has no server behind
-            // it to toggle, and swallowing the click would silently do nothing.
-            HoverHandler {
-              id: rowHover
-              enabled: !serverRow.heading
-            }
-
-            TapHandler {
-              enabled: !serverRow.heading
-              onTapped: root.toggleMonitored(serverRow.modelData.server.name)
-            }
-
-            // The heading: the region name, plus a hairline to separate it from the
-            // group above. Sits flush left so it lines up with the server
-            // names rather than with the dots.
-            Text {
-              anchors.left: parent.left
-              anchors.leftMargin: Style.space(2)
-              anchors.right: parent.right
-              anchors.bottom: parent.bottom
-              anchors.bottomMargin: Style.space(1)
-              visible: serverRow.heading
-              // Plain text, never rich: a heading is a region name taken
-              // straight from the payload, and Qt's default (AutoText) would
-              // let the endpoint hand us markup. A <img src="..."> in a name
-              // is not inert -- Qt's rich-text loader fetches it, which is an
-              // outbound request to a host of the endpoint's choosing, once per
-              // poll. Servers.plain() is the second line of defence; this is
-              // the one that actually holds.
-              textFormat: Text.PlainText
-              text: modelData.label
-              elide: Text.ElideRight
-              // The theme's accent, not the status colour: a heading is
-              // structure, not a verdict, and a green heading next to a green
-              // "online" row would read as a server that is up.
-              color: Commons.Color.accent
-              font.family: Style.fontFamily
-              font.pixelSize: Style.font.caption
-              font.weight: Font.DemiBold
-              font.capitalization: Font.AllUppercase
-              font.letterSpacing: 0.6
-            }
-
-            Rectangle {
-              id: dot
-              visible: !serverRow.heading
-              width: Style.space(8)
-              height: Style.space(8)
-              radius: width / 2
-              anchors.left: parent.left
-              anchors.leftMargin: Style.space(2) + serverRow.indent
-              anchors.verticalCenter: parent.verticalCenter
-              color: root.colorForState(serverRow.rowState, serverRow.muted)
-            }
-
-            ToggleSwitch {
-              id: monitorSwitch
-              visible: !serverRow.heading
-              anchors.right: parent.right
-              anchors.rightMargin: serverRow.indent
-              anchors.verticalCenter: parent.verticalCenter
-              checked: !serverRow.muted
-              // The row handles the click; the switch only reports the value.
-              interactive: false
-              foreground: contentForeground
-            }
-
-            // Right-aligned, sitting clear of the switch by the gap the
-            // settings rows use between a label and its control. The name is
-            // bounded by the status rather than the row edge, so the two cannot
-            // overlap when the label is the longer of the pair ("ongoing
-            // issues").
+            // A problems-only monitor: the games being watched, and under each
+            // of them only the servers that are currently reporting something.
             //
-            // A heading states nothing, so it renders no status at all -- and
-            // not merely a hidden one. textForState falls through to "offline"
-            // for a state it does not recognise, so a heading that only set
-            // `visible: false` would still evaluate to "offline" beside NA and
-            // EU. Nothing draws it today, but the row would be one binding
-            // change away from claiming a server is down.
-            Text {
-              id: statusText
-              visible: !serverRow.heading
-              anchors.right: monitorSwitch.left
-              anchors.rightMargin: Style.space(12)
-              anchors.verticalCenter: parent.verticalCenter
-              text: serverRow.heading
-                ? "" : root.textForState(serverRow.rowState, serverRow.muted)
-              color: root.colorForState(serverRow.rowState, serverRow.muted)
-              font.family: Style.fontFamily
-              font.pixelSize: Style.font.caption
+            // The trailing text is the row's own state, so the row owns the
+            // click and opens the provider's site. No switch: 2.0 watches
+            // whole games rather than individual servers.
+            Repeater {
+              model: root.problemRows
+
+              delegate: Rectangle {
+                id: problemRow
+                required property var modelData
+                required property int index
+
+                readonly property bool isHeading: modelData.kind !== "problem"
+
+                width: serversTab.width
+                // A heading is a label for the rows under it, so it is shorter
+                // than a row and the column's own spacing gives it the air.
+                height: problemRow.isHeading ? Style.space(16) : Style.space(30)
+                radius: Style.cornerRadius
+                color: !problemRow.isHeading && rowHover.hovered
+                  ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
+                  : "transparent"
+
+                // Only a problem row is clickable: a heading has nothing
+                // behind it to open, and swallowing the click would silently
+                // do nothing.
+                HoverHandler {
+                  id: rowHover
+                  enabled: !problemRow.isHeading
+                }
+
+                TapHandler {
+                  enabled: !problemRow.isHeading
+                  onTapped: {
+                    // The site url comes from the plugin's own registry, not
+                    // from the network, so it is a fixed https url.
+                    if (modelData.siteUrl) {
+                      Quickshell.execDetached(["omarchy-launch-browser", modelData.siteUrl])
+                    }
+                    root.close()
+                  }
+                }
+
+                // The heading: the game name (or the group name), plus a
+                // hairline to separate it from the group above. Sits flush
+                // left so it lines up with the row names rather than with the
+                // dots.
+                Text {
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(2)
+                  anchors.right: parent.right
+                  anchors.bottom: parent.bottom
+                  anchors.bottomMargin: Style.space(1)
+                  visible: problemRow.isHeading
+                  // Plain text, never rich: a heading is a name taken
+                  // straight from the payload, and Qt's default (AutoText)
+                  // would let the endpoint hand us markup. A <img src="...">
+                  // in a name is not inert -- Qt's rich-text loader fetches
+                  // it, which is an outbound request to a host of the
+                  // endpoint's choosing, once per poll. This is the line that
+                  // actually holds.
+                  textFormat: Text.PlainText
+                  text: modelData.label
+                  elide: Text.ElideRight
+                  // The theme's accent, not the status colour: a heading is
+                  // structure, not a verdict, and a green heading next to a
+                  // green "online" row would read as a server that is up.
+                  color: Commons.Color.accent
+                  font.family: Style.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.weight: Font.DemiBold
+                  font.capitalization: Font.AllUppercase
+                  font.letterSpacing: 0.6
+                }
+
+                Rectangle {
+                  visible: !problemRow.isHeading
+                  width: Style.space(8)
+                  height: Style.space(8)
+                  radius: width / 2
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: root.colorForState(modelData.state)
+                }
+
+                // Right-aligned state text. The label is bounded by the status
+                // rather than the row edge, so the two cannot overlap when
+                // the label is the longer of the pair ("ongoing issues").
+                Text {
+                  visible: !problemRow.isHeading
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(14)
+                  anchors.right: stateText.left
+                  anchors.rightMargin: Style.space(10)
+                  anchors.verticalCenter: parent.verticalCenter
+                  // The display name from the payload. Plain text for the
+                  // same reason as the heading above: this is the label a
+                  // hostile endpoint controls most directly.
+                  textFormat: Text.PlainText
+                  text: modelData.label
+                  elide: Text.ElideRight
+                  color: contentForeground
+                  font.family: Style.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+
+                Text {
+                  id: stateText
+                  visible: !problemRow.isHeading
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: root.textForState(modelData.state)
+                  color: root.colorForState(modelData.state)
+                  font.family: Style.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
             }
 
-            Text {
-              visible: !serverRow.heading
-              anchors.left: dot.right
-              anchors.leftMargin: Style.space(10)
-              anchors.right: statusText.left
-              anchors.rightMargin: Style.space(10)
-              anchors.verticalCenter: parent.verticalCenter
-              // The display name, not the payload key: the panel reads
-              // region-first while the settings still store the site's name.
-              // Plain text for the same reason as the heading above: this is
-              // the label a hostile endpoint controls most directly, since any
-              // string with no usable region reaches label() verbatim.
-              textFormat: Text.PlainText
-              text: modelData.label
-              elide: Text.ElideRight
-              color: serverRow.muted ? root.dimmed : contentForeground
-              font.family: Style.fontFamily
-              font.pixelSize: Style.font.body
+            // Nothing to report. The message says which of the several
+            // reasons applies, so an empty panel is never mistaken for a
+            // quiet one.
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+              visible: root.problemRows.length === 0
+
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.emptyServersText()
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+                wrapMode: Text.WordWrap
+              }
+
+              Text {
+                width: parent.width
+                visible: root.emptyServersHint() !== ""
+                textFormat: Text.PlainText
+                text: root.emptyServersHint()
+                color: root.dimmed
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
             }
           }
-        }
 
-        PanelSeparator {
-          width: parent.width
-          foreground: contentForeground
-        }
+          // ---- Games tab ----
+          Column {
+            id: gamesTab
+            width: parent.width
+            spacing: Style.space(4)
+            visible: root.activeTab === "games"
 
-        // Reachable without leaving the panel, since left click no longer opens
-        // the site directly.
-        Rectangle {
-          id: siteLink
-          width: parent.width
-          height: Style.space(24)
-          radius: Style.cornerRadius
-          color: siteHover.hovered
-            ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
-            : "transparent"
+            // One row per game in the registry. The whole row toggles the
+            // game on or off, and the trailing switch only reports the
+            // value: one input, one place that flips a game.
+            Repeater {
+              model: root.gameRows
 
-          HoverHandler {
-            id: siteHover
-          }
+              delegate: Rectangle {
+                id: gameRow
+                required property var modelData
+                required property int index
 
-Text {
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Open esoserverstatus.net"
-            color: contentForeground
-            font.family: Style.fontFamily
-            font.pixelSize: Style.font.caption
-            font.underline: siteHover.hovered
-          }
+                width: gamesTab.width
+                // Two lines of text, so the row is taller than a problem
+                // row.
+                height: Style.space(44)
+                radius: Style.cornerRadius
+                color: gameHover.hovered
+                  ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
+                  : "transparent"
 
-          TapHandler {
-            onTapped: {
-              Quickshell.execDetached(["omarchy-launch-browser", "https://esoserverstatus.net/"])
-              root.close()
+                HoverHandler {
+                  id: gameHover
+                }
+
+                TapHandler {
+                  onTapped: root.toggleWatched(gameRow.modelData.id)
+                }
+
+                Rectangle {
+                  id: gameDot
+                  width: Style.space(8)
+                  height: Style.space(8)
+                  radius: width / 2
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: root.colorForGame(gameRow.modelData)
+                }
+
+                Column {
+                  anchors.left: gameDot.right
+                  anchors.leftMargin: Style.space(10)
+                  anchors.right: gameSwitch.left
+                  anchors.rightMargin: Style.space(10)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: gameRow.modelData.name
+                    elide: Text.ElideRight
+                    color: gameRow.modelData.watched ? contentForeground : root.dimmed
+                    font.family: Style.fontFamily
+                    font.pixelSize: Style.font.body
+                    font.weight: Font.DemiBold
+                  }
+
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: root.gameStateText(gameRow.modelData)
+                    elide: Text.ElideRight
+                    color: gameRow.modelData.watched
+                      ? root.colorForGame(gameRow.modelData)
+                      : root.dimmed
+                    font.family: Style.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+
+                ToggleSwitch {
+                  id: gameSwitch
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  checked: gameRow.modelData.watched
+                  // The row handles the click; the switch only reports the
+                  // value.
+                  interactive: false
+                  foreground: contentForeground
+                }
+              }
             }
           }
-        }
 
-        Text {
-          width: parent.width
-          padding: Style.space(10)
-          text: "Version: " + root.version
-          color: contentForeground
-          font.family: Style.fontFamily
-          font.pixelSize: Style.font.caption
-          opacity: 0.5
+          // ---- Settings tab ----
+          Column {
+            id: settingsTab
+            width: parent.width
+            spacing: Style.space(4)
+            visible: root.activeTab === "settings"
+
+            // Pause sits above the intervals on purpose: while it is on, the two
+            // intervals below describe a poll that is not happening. Resuming forces
+            // a refresh in Service.qml, so this is not a mute-then-wait switch.
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              ToggleSwitch {
+                id: pauseSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.paused
+                foreground: contentForeground
+                onToggled: root.setSetting("paused", !root.paused)
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: pauseSwitch.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Pause polling"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            // Each row is an Item, not a Row: a Row positions its children itself
+            // and rejects anchors, which is what puts the control on the trailing
+            // edge. Labels are bounded by the control and elide, so a longer
+            // label or a larger theme font can never overlap the control.
+            //
+            // Numeric ranges mirror the clamps in Service.qml, so a value cannot be
+            // set that the service would silently override.
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              NumberField {
+                id: healthyField
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                label: ""
+                from: 120
+                to: 3600
+                stepSize: 30
+                value: root.intSetting("healthyInterval", 300)
+                foreground: contentForeground
+                fontFamily: Style.fontFamily
+                fontSize: Style.font.bodySmall
+                onModified: function(v) { root.queueInterval("healthyInterval", v) }
+                // Looking away from the field is the commit point. Wired to the
+                // inner SpinBox through NumberField's own `field` alias rather than
+                // to focus on the row, so a click elsewhere in the panel does not
+                // read as finishing an edit and a Tab away from the field does.
+                Connections {
+                  target: healthyField.field
+                  function onActiveFocusChanged() {
+                    if (!healthyField.field.activeFocus) root.flushInterval()
+                  }
+                }
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: healthyField.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Healthy poll (s)"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              NumberField {
+                id: alertField
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                label: ""
+                from: 30
+                to: 1800
+                stepSize: 30
+                value: root.intSetting("alertInterval", 60)
+                foreground: contentForeground
+                fontFamily: Style.fontFamily
+                fontSize: Style.font.bodySmall
+                onModified: function(v) { root.queueInterval("alertInterval", v) }
+                Connections {
+                  target: alertField.field
+                  function onActiveFocusChanged() {
+                    if (!alertField.field.activeFocus) root.flushInterval()
+                  }
+                }
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: alertField.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Incident poll (s)"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              ToggleSwitch {
+                id: recoverySwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.boolSetting("notifyRecovery", true)
+                foreground: contentForeground
+                onToggled: root.setSetting("notifyRecovery", !root.boolSetting("notifyRecovery", true))
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: recoverySwitch.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Notify on recovery"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              ToggleSwitch {
+                id: outageSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.boolSetting("notifyOutage", true)
+                foreground: contentForeground
+                onToggled: root.setSetting("notifyOutage", !root.boolSetting("notifyOutage", true))
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: outageSwitch.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Notify when a server goes down"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              ToggleSwitch {
+                id: colorizeSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.boolSetting("colorizeIcon", true)
+                foreground: contentForeground
+                onToggled: root.setSetting("colorizeIcon", !root.boolSetting("colorizeIcon", true))
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: colorizeSwitch.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Colour bar icon by status"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              ToggleSwitch {
+                id: hideGamesSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.boolSetting("hideGamesTabWhenSingle", false)
+                foreground: contentForeground
+                onToggled: root.setSetting("hideGamesTabWhenSingle", !root.boolSetting("hideGamesTabWhenSingle", false))
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: hideGamesSwitch.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Hide Games tab with one game"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              ToggleSwitch {
+                id: detailSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.boolSetting("detail", false)
+                foreground: contentForeground
+                onToggled: root.setSetting("detail", !root.boolSetting("detail", false))
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: detailSwitch.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Count in tooltip"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+          }
         }
       }
 
-      // ---- Settings tab ----
-      Column {
-        id: settingsTab
+      // The version footer, below the scrollable tab content and outside it,
+      // so it stays visible on every tab.
+      Text {
         width: parent.width
-        spacing: Style.space(4)
-        visible: root.tab === 1
-
-        // Pause sits above the intervals on purpose: while it is on, the two
-        // intervals below describe a poll that is not happening. Resuming forces
-        // a refresh in Service.qml, so this is not a mute-then-wait switch.
-        Item {
-          width: parent.width
-          height: Style.spacing.controlHeight
-
-          ToggleSwitch {
-            id: pauseSwitch
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            checked: root.paused
-            foreground: contentForeground
-            onToggled: root.setSetting("paused", !root.paused)
-          }
-
-          Text {
-            anchors.left: parent.left
-            anchors.right: pauseSwitch.left
-            anchors.rightMargin: Style.space(12)
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Pause polling"
-            elide: Text.ElideRight
-            color: contentForeground
-            font.family: Style.fontFamily
-            font.pixelSize: Style.font.body
-          }
-        }
-
-        // Each row is an Item, not a Row: a Row positions its children itself
-        // and rejects anchors, which is what puts the control on the trailing
-        // edge. Labels are bounded by the control and elide, so a longer
-        // label or a larger theme font can never overlap the control.
-        //
-        // Numeric ranges mirror the clamps in Service.qml, so a value cannot be
-        // set that the service would silently override.
-        Item {
-          width: parent.width
-          height: Style.spacing.controlHeight
-
-          NumberField {
-            id: healthyField
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            label: ""
-            from: 120
-            to: 3600
-            stepSize: 30
-            value: root.intSetting("healthyInterval", 300)
-            foreground: contentForeground
-            fontFamily: Style.fontFamily
-            fontSize: Style.font.bodySmall
-            onModified: function(v) { root.queueInterval("healthyInterval", v) }
-            // Looking away from the field is the commit point. Wired to the
-            // inner SpinBox through NumberField's own `field` alias rather than
-            // to focus on the row, so a click elsewhere in the panel does not
-            // read as finishing an edit and a Tab away from the field does.
-            Connections {
-              target: healthyField.field
-              function onActiveFocusChanged() {
-                if (!healthyField.field.activeFocus) root.flushInterval()
-              }
-            }
-          }
-
-          Text {
-            anchors.left: parent.left
-            anchors.right: healthyField.left
-            anchors.rightMargin: Style.space(12)
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Healthy poll (s)"
-            elide: Text.ElideRight
-            color: contentForeground
-            font.family: Style.fontFamily
-            font.pixelSize: Style.font.body
-          }
-        }
-
-        Item {
-          width: parent.width
-          height: Style.spacing.controlHeight
-
-          NumberField {
-            id: alertField
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            label: ""
-            from: 30
-            to: 1800
-            stepSize: 30
-            value: root.intSetting("alertInterval", 60)
-            foreground: contentForeground
-            fontFamily: Style.fontFamily
-            fontSize: Style.font.bodySmall
-            onModified: function(v) { root.queueInterval("alertInterval", v) }
-            Connections {
-              target: alertField.field
-              function onActiveFocusChanged() {
-                if (!alertField.field.activeFocus) root.flushInterval()
-              }
-            }
-          }
-
-          Text {
-            anchors.left: parent.left
-            anchors.right: alertField.left
-            anchors.rightMargin: Style.space(12)
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Incident poll (s)"
-            elide: Text.ElideRight
-            color: contentForeground
-            font.family: Style.fontFamily
-            font.pixelSize: Style.font.body
-          }
-        }
-
-        Item {
-          width: parent.width
-          height: Style.spacing.controlHeight
-
-          ToggleSwitch {
-            id: recoverySwitch
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            checked: root.boolSetting("notifyRecovery", true)
-            foreground: contentForeground
-            onToggled: root.setSetting("notifyRecovery", !root.boolSetting("notifyRecovery", true))
-          }
-
-          Text {
-            anchors.left: parent.left
-            anchors.right: recoverySwitch.left
-            anchors.rightMargin: Style.space(12)
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Notify on recovery"
-            elide: Text.ElideRight
-            color: contentForeground
-            font.family: Style.fontFamily
-            font.pixelSize: Style.font.body
-          }
-        }
-
-        Item {
-          width: parent.width
-          height: Style.spacing.controlHeight
-
-          ToggleSwitch {
-            id: detailSwitch
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            checked: root.boolSetting("detail", false)
-            foreground: contentForeground
-            onToggled: root.setSetting("detail", !root.boolSetting("detail", false))
-          }
-
-          Text {
-            anchors.left: parent.left
-            anchors.right: detailSwitch.left
-            anchors.rightMargin: Style.space(12)
-            anchors.verticalCenter: parent.verticalCenter
-            text: "Count in tooltip"
-            elide: Text.ElideRight
-            color: contentForeground
-            font.family: Style.fontFamily
-            font.pixelSize: Style.font.body
-          }
-        }
+        padding: Style.space(10)
+        text: "Version: " + root.version
+        textFormat: Text.PlainText
+        color: contentForeground
+        font.family: Style.fontFamily
+        font.pixelSize: Style.font.caption
+        opacity: 0.5
       }
     }
   }
