@@ -32,7 +32,7 @@ import {
   computeState,
   finalize,
 } from "../providers/Normalize.mjs";
-import { esoProvider, parseEso } from "../providers/Eso.mjs";
+import { esoProvider, parseEso, parseEsoRows } from "../providers/Eso.mjs";
 import { ffxivProvider, parseFfxiv, WORLD_DC } from "../providers/Ffxiv.mjs";
 import { statuspageProvider, parseStatuspage } from "../providers/Statuspage.mjs";
 import { wowProvider } from "../providers/Wow.mjs";
@@ -654,6 +654,74 @@ test("ESO accepts exactly 256 servers", () => {
   assert.ok(result);
   assert.equal(result.totalCount, 256);
   assert.equal(result.status, "green");
+});
+
+// ---------------------------------------------------------------------------
+// 8b. ESO legacy rows (parseEsoRows)
+// ---------------------------------------------------------------------------
+
+test("parseEsoRows returns one row per server, all online for the fixture", () => {
+  const rows = parseEsoRows(esoPayload());
+  assert.ok(rows, "parseEsoRows should return rows for the fixture");
+  assert.equal(rows.length, 7, `expected 7 rows, got ${rows.length}`);
+  for (const row of rows) {
+    assert.equal(typeof row.name, "string");
+    assert.equal(row.state, "online");
+  }
+});
+
+test("parseEsoRows keeps the raw payload key as the name", () => {
+  const rows = parseEsoRows(
+    esoPayload((d) => {
+      d.servers["PS4-NA"] = false;
+      d.servers["PC-NA"] = 2;
+    }),
+  );
+  assert.ok(rows);
+  const byName = new Map(rows.map((r) => [r.name, r.state]));
+  // The raw key, never the display label: `mutedServers` is a list of exactly
+  // these keys, so rewriting one would change what an existing setting means.
+  assert.equal(byName.get("PS4-NA"), "offline");
+  assert.equal(byName.get("PC-NA"), "issues");
+  assert.ok(byName.has("PC-EU"), "the raw key should be present verbatim");
+});
+
+test("parseEsoRows returns rows in payload order", () => {
+  const raw = JSON.stringify({
+    servers: { "ZZZ-NA": true, "AAA-NA": false },
+  });
+  const rows = parseEsoRows(raw);
+  assert.ok(rows);
+  assert.deepEqual(
+    rows.map((r) => r.name),
+    ["ZZZ-NA", "AAA-NA"],
+    "rows should follow the order the keys appear in the document",
+  );
+  assert.deepEqual(
+    rows.map((r) => r.state),
+    ["online", "offline"],
+  );
+});
+
+test("parseEsoRows returns null for malformed payloads", () => {
+  assert.equal(parseEsoRows(undefined), null, "undefined payload");
+  assert.equal(parseEsoRows(null), null, "null payload");
+  assert.equal(parseEsoRows(42), null, "non-string payload");
+  assert.equal(parseEsoRows("not json"), null, "invalid JSON");
+  assert.equal(parseEsoRows("[]"), null, "JSON array");
+  assert.equal(parseEsoRows(JSON.stringify({ message: "no servers" })), null, "missing servers");
+  assert.equal(parseEsoRows(JSON.stringify({ servers: [] })), null, "servers is an array");
+  assert.equal(parseEsoRows(JSON.stringify({ servers: {} })), null, "servers is empty");
+});
+
+test("parseEsoRows returns null for an oversized body", () => {
+  assert.equal(parseEsoRows("x".repeat(MAX_BODY_CHARS + 1)), null);
+});
+
+test("parseEsoRows returns null for more than 256 servers", () => {
+  const servers = {};
+  for (let i = 0; i < 257; i++) servers[`PC-${i}`] = true;
+  assert.equal(parseEsoRows(JSON.stringify({ servers })), null);
 });
 
 // ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@ BarWidget {
   id: root
   moduleName: "murankar.eso-server-status"
 
-  readonly property string icon: ""
+  readonly property string icon: "󰒋"
 
   // All networking lives in the service, so the cost is one request per
   // interval for the whole shell rather than one per bar surface.

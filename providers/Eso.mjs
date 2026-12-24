@@ -87,15 +87,13 @@ function stateOf(value) {
   return "offline";
 }
 
-// Parse the refresh payload.
+// The raw payload -> { names, servers, message } step, shared by the
+// normalized reading and the legacy row list.
 //
 // Returns null for anything that cannot be believed: a body that is not
 // JSON, a body that is not an object, a missing or non-object `servers`
 // map, an empty fleet, or a fleet larger than the row cap.
-export function parseEso(payloads) {
-  var input = payloads || {};
-  var raw = input.refresh;
-
+function readRefresh(raw) {
   if (typeof raw !== "string") return null;
   if (raw.length > MAX_BODY_CHARS) return null;
 
@@ -115,6 +113,48 @@ export function parseEso(payloads) {
   var names = Object.keys(servers);
   if (names.length === 0) return null;
   if (names.length > MAX_ROWS) return null;
+
+  return { names: names, servers: servers, message: payload.message };
+}
+
+// The legacy per-server rows, as the 1.4.x panel expects them:
+// [{ name, state }] with name being the *raw payload key*.
+//
+// The key is never rewritten. `mutedServers` is a list of exactly these keys,
+// so a label is carried beside the key and never in place of it: changing
+// what a row *shows* must not change what an existing setting *means*.
+//
+// The rows are returned in payload order (the order the keys appear in the
+// document), not in panel order. The panel sorts a copy of this list itself
+// (see Servers.js compare), so the service has no opinion about the order
+// and cannot get it wrong.
+//
+// Returns null for the same reasons readRefresh() does, so a caller can
+// treat "no rows" and "no reading" the same way.
+export function parseEsoRows(raw) {
+  var read = readRefresh(raw);
+  if (!read) return null;
+
+  var rows = [];
+  for (var i = 0; i < read.names.length; i++) {
+    var name = read.names[i];
+    rows.push({ name: name, state: stateOf(read.servers[name]) });
+  }
+  return rows;
+}
+
+// Parse the refresh payload.
+//
+// Returns null for anything that cannot be believed: a body that is not
+// JSON, a body that is not an object, a missing or non-object `servers`
+// map, an empty fleet, or a fleet larger than the row cap.
+export function parseEso(payloads) {
+  var input = payloads || {};
+  var read = readRefresh(input.refresh);
+  if (!read) return null;
+
+  var names = read.names;
+  var servers = read.servers;
 
   var onlineCount = 0;
   var problems = [];
@@ -144,7 +184,7 @@ export function parseEso(payloads) {
     onlineCount: onlineCount,
     totalCount: names.length,
     problems: problems,
-    message: safeMessage(payload.message),
+    message: safeMessage(read.message),
     maxRows: MAX_ROWS,
   });
 }
