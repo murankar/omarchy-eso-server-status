@@ -1,64 +1,87 @@
-# ESO Server Status
+# Game Server Status
 
 An [Omarchy](https://omarchy.org/) status-bar widget that watches
-[esoserverstatus.net](https://esoserverstatus.net/) and colours a single glyph
-according to the health of the Elder Scrolls Online server fleet.
+[Elder Scrolls Online](https://esoserverstatus.net/),
+[Final Fantasy XIV](https://na.finalfantasyxiv.com/lodestone/worldstatus/) and
+[World of Warcraft](https://worldofwarcraft.statuspage.io/), and colours a
+single glyph according to the health of the game servers you are watching.
+
+The plugin id, the repository and the install path are unchanged
+(`murankar.eso-server-status`): only the display name and the capabilities
+changed.
 
 | State | Colour | Meaning |
 |---|---|---|
-| Green | all 7 servers online | nothing to do |
-| Orange | any mix | partial outage, or a server flagged "ongoing issues" |
-| Red | all 7 servers offline | total outage |
-| (neutral) | last reading is stale | the endpoint could not be reached |
+| Green | every watched game is green | nothing to do |
+| Red | every watched game is red | all of them are plainly offline |
+| Orange | anything else | a partial outage, an issue, or a maintenance window |
+| (neutral) | stale, paused, nothing watched, or `colorizeIcon` off | the plugin makes no claim |
 
 Upgrading? See [Patch Notes](Patch-Notes.md) for what changed in each version.
 
 ## Latest changes
 
-**v1.4.2** (correctness fix)
-- Fixed recovery notifications so they only fire when the fleet is actually back to green, not on every successful poll during an ongoing outage.
+**v2.0.0** — multi-game rewrite
 
-**v1.4.1** (repository-layout release, no plugin behavior changes)
-- Working notes moved into tracked `specs/` documentation; plugin code unchanged from v1.4.0.
-
-**v1.4.0** (security/correctness release)
-- Render remote server names as plain text and sanitize displayed names, preventing rich-text fetches from untrusted payloads.
-- Bound response size before parsing (`curl --max-filesize`, pre-parse body guard) and reject implausibly large server fleets.
-- Fixed recovery notifications so they fire on actual recovery, not on outage transition.
-- Prevented wedged polling when a fetch never reports; stale readings age out correctly.
-- Reduced `shell.json` churn by coalescing numeric setting commits; improved mute lookup performance.
-- Shell/panel integration hardening: panel-switch keys, `ipcTarget` summon/hide/toggle, safer foreground color usage, `curl -q` to ignore `~/.curlrc`, and stricter payload shape validation.
+- Rebranded to **Game Server Status**. The plugin id, the repository URL and
+  the install path are unchanged, so `omarchy plugin update` works exactly as
+  before.
+- The plugin now monitors three games: **Elder Scrolls Online**,
+  **Final Fantasy XIV** and **World of Warcraft**, each with its own provider
+  and its own endpoints. A new **Games** tab chooses which of them are watched;
+  ESO is watched by default.
+- The **Servers** tab is now a problems-only monitor: it lists only the servers
+  that are currently reporting something, grouped by game and by provider
+  group. A healthy fleet shows `All monitored servers online`.
+- **Maintenance awareness.** A fleet that is down inside its game's routine
+  maintenance window reads amber and says `likely scheduled maintenance`; the
+  same fleet outside the window reads red and says `potentially unscheduled
+  outage`. The hints are guesses, never facts.
+- New settings: `notifyOutage`, `colorizeIcon` and `hideGamesTabWhenSingle`.
+  Per-server muting is gone — 2.0 watches whole games, so the 1.x
+  `mutedServers` setting is ignored.
+- The bar widget gained a multi-game tooltip, a smart right-click (the status
+  page of the game that needs it), and a neutral "no games watched" state that
+  stays visible.
 
 For full details, see [Patch Notes](Patch-Notes.md).
 
 ## Screenshots
 
-![The per-server panel, opened by left-clicking the bar entry](preview.png)
+![The panel on its Games tab, opened by left-clicking the bar entry](preview.png)
 
-The panel has two tabs. **Servers** (above) lists each server with its own
-status colour. **Settings** holds the poll intervals, the recovery
-notification, and the pause switch:
+The panel has three tabs. **Games** (above) lists every supported game with
+its state dot and a switch that turns it on or off. **Servers** is a
+problems-only monitor of the games you are watching. **Settings** holds the
+poll intervals, the notification switches and the appearance options:
 
 ![The Settings tab](docs/preview-settings.png)
 
 Full-screen captures of the panel open on the live bar, for context:
 
+- [Games tab, full screen](docs/panel-games-fullscreen.png)
 - [Servers tab, full screen](docs/panel-servers-fullscreen.png)
 - [Settings tab, full screen](docs/panel-settings-fullscreen.png)
 
 ## Requirements
 
-- Omarchy with the Quickshell-based `omarchy-shell` bar (developed and verified
-  against Omarchy on Hyprland 0.56.2, Quickshell 0.3.1)
+- Omarchy (tested on Omarchy 4.6.x, on the desktop and in a VM) with the
+  Quickshell-based `omarchy-shell` bar
 - `curl` on `PATH` — the plugin shells out to it for each poll
 - `omarchy-launch-browser` and `omarchy-notification-send` (both ship with
   Omarchy)
-- Outbound HTTPS to `esoserverstatus.net`
-- A Nerd Font covering U+EB50 for the glyph to render
+- Outbound HTTPS to three fixed sources:
+  - ESO: `https://esoserverstatus.net/api/refresh` (sent with the
+    `X-Requested-With` and `Accept` headers the endpoint expects)
+  - FFXIV: `https://frontier.ffxiv.com/worldStatus/current_status.json`, plus
+    the optional `https://frontier.ffxiv.com/worldStatus/gate_status.json`
+  - WoW: `https://worldofwarcraft.statuspage.io/api/v2/status.json` and
+    `https://worldofwarcraft.statuspage.io/api/v2/components.json`
+- A Nerd Font covering U+F048B (󰒋) for the glyph to render
 
-There is no build step and no runtime dependency beyond the above. The plugin
-reads `https://esoserverstatus.net/api/refresh`, the same public JSON endpoint
-the website's own page uses. No API key is required.
+There is no build step and no API key. The plugin reads public JSON
+endpoints; the `.mjs` provider modules under `providers/` are loaded directly
+by the QML layer, so there is nothing to compile.
 
 ## Install
 
@@ -129,128 +152,88 @@ it.
 
 | Action | Result |
 |---|---|
-| **Hover** | Tooltip reads `ESO Server Status` (or `ESO Server Status - 6/7 online` when the `detail` setting is on) |
-| **Left click** | Toggles the per-server panel |
-| **Right click** | Opens <https://esoserverstatus.net/> in your browser |
+| **Hover** | Tooltip reads `Game Server Status`, followed by the current situation: `polling paused`, `no games monitored`, `no servers monitored`, `status unavailable`, or a problem summary such as `ESO: PC-NA likely scheduled maintenance` or `FFXIV: 5 problems`. Several games are joined with ` · `. With the `detail` setting on, a healthy fleet reads `7/7 online`. |
+| **Left click** | Toggles the panel |
+| **Right click** | Opens the status page of the first watched game that has problems; failing that, the first watched game; failing that, the ESO status page |
 | **Middle click** | Forces an immediate re-poll instead of waiting out the current interval |
 
-The widget is hidden entirely until the first successful response arrives, so it
-never appears in the bar as a meaningless empty slot during startup.
+The widget is hidden until the first reading lands, so it never appears in the
+bar as a meaningless empty slot during startup. The one exception is the
+"no games watched" state: the glyph stays visible and neutral, because it is
+the only way back to the **Games** tab, where a game can be switched on again.
 
-### The server panel
+### The panel
 
-Left click opens a popout under the bar entry listing all seven servers, each
-coloured by its own reported state rather than by the fleet as a whole:
+Left click opens a popout under the bar entry. It is a pure view: it never
+performs a request of its own, so opening it does not change the request
+budget below.
 
-| State | Colour | Meaning |
-|---|---|---|
-| `online` | green | The service reported `true` |
-| `ongoing issues` | amber | The service reported `2`: reachable, but impaired |
-| `offline` | red | The service reported `false` |
-| `unknown` | dimmed | The last poll failed, so no state is being claimed |
-| `muted` | dimmed | The row's switch is off, so this server is not being watched |
+#### Servers tab — problems only
 
-Amber is deliberately distinct from red: a server reporting ongoing issues is
-still up, and collapsing the two would overstate the severity.
+The **Servers** tab shows the games you are watching and, under each of them,
+only the servers that are currently reporting something. A healthy game
+contributes no rows at all, so a quiet panel is a short panel.
 
-#### Names and grouping
+Rows are grouped by watched game first, then by the provider's own group (the
+region for ESO, the data centre for FFXIV, the page for WoW). Clicking a
+problem row opens that provider's status page in your browser.
 
-Rows are grouped by region — `NA`, then `EU`, then the public test server. The
-heading names the region once, so the rows under it name only the device:
+The empty states say exactly why the panel is empty:
 
-```
-NA
-PC
-PlayStation
-XBOX
-EU
-PC
-PlayStation
-XBOX
-Public Test Server
-PC-PTS
-```
-
-The site keys its payload device-first (`PC-NA`, `PS4-EU`, `XBOX-NA`), so `PC`
-under `NA` is `PC-NA` and `PlayStation` is `PS4-NA`. Repeating the region on
-every row would say the same thing seven times; the heading is the place for it.
-
-`PS4` is shown as `PlayStation`, which is the name the console is sold under.
-A device the plugin has no name for keeps the site's own, and a region it does
-not recognise still gets a heading and sorts after the test server rather than
-being dropped.
-
-The public test server is the exception and keeps the name the site gives it:
-it is a single server rather than a region, so it is not renamed to `PC` and
-its group is labelled for what it is.
-
-Headings are drawn in the theme's accent colour, as is the `7 of 7 servers
-online` count. They carry no status text — a heading is not a server, so
-nothing next to `NA` or `EU` claims to be online or offline.
-
-Only the display name changes. `mutedServers` still stores the site's own keys,
-so a switch you flipped before this existed keeps pointing at the same server.
-
-Each row also carries a switch. Leaving a server on watches it; switching it
-off **mutes** it: the server is dropped from the `N of M` count and from the
-green/amber/red verdict that colours the bar glyph, and its row goes dim and
-says `muted` rather than claiming a state nobody is watching. If you only play
-on North America, a European outage then costs you nothing — the glyph stays
-green and the count reads `1 of 1 servers online`.
-
-Muting is per server and nothing else: the poll still runs, and it still
-returns the whole fleet in one response, so muting never changes how many
-requests the plugin makes. It does change the cadence, in the direction you
-want — a fleet that is only broken on servers you have muted is not treated as
-an incident, so it does not trigger the 60-second poll.
-
-A muted row says `muted` and goes dim, in the same way a paused one does. A
-coloured dot next to a server the plugin is not watching would be a claim the
-plugin has withdrawn.
-
-Two details worth knowing:
-
-- **Muting is a deny-list**, stored as `mutedServers` in your
-  `~/.config/omarchy/shell.json`. An install that never touched the switches
-  has no key at all and monitors everything, and a server the site adds later
-  arrives monitored rather than silently switched off by a list that never
-  mentioned it.
-- **Switching every server off is allowed.** There is nothing to report, so the
-  glyph goes plain, the tooltip says `no servers monitored`, and the panel
-  header says the same — rather than the widget vanishing and taking the
-  switches with it. The fleet is back one click away.
-
-The panel opens under the bar entry, closes on outside click, on `Escape`, and
-via the shell's normal panel dismissal, and carries its own link to the site so
-right click is never the only route there. It is a pure view: it never performs
-a request of its own, so opening it does not change the request budget below.
-
-### Tabs
-
-The panel has two tabs, set between a pair of dividers and drawn the same way as
-the DNS provider row in the network panel, so the two read as the same control:
-
-| Tab | Contents |
+| Situation | What it says |
 |---|---|
-| **Servers** | The seven-server list with a per-server monitor switch, plus the site link |
-| **Settings** | The five polling settings below |
+| Everything is up | `All monitored servers online` |
+| Nothing is watched | `No games monitored`, with the hint `Enable a game in the Games tab.` |
+| No reading yet | `Waiting for first update` |
+| The last poll failed or aged out | `Status unavailable` |
+| Polling is paused | `Polling paused` |
 
-### Settings
+There are no per-server switches in 2.0. Watching is per game: the **Games**
+tab decides which games are in scope.
 
-All five are editable from the panel's **Settings** tab and are stored in your
-`~/.config/omarchy/shell.json`.
+#### Games tab — what is watched
+
+The **Games** tab lists every game the plugin knows about — Elder Scrolls
+Online, Final Fantasy XIV and World of Warcraft — with a state dot, a
+one-line state and a switch. The whole row is the switch: tapping it turns the
+game on or off, and the change is written to the `watchedGames` setting.
+
+Only ESO is watched out of the box. The state line says what the game is doing
+(`All 7 servers online`, `84 of 85 servers online`, `Not monitored`,
+`Waiting for first update`, `Status unavailable`), and when every problem of a
+game is maintenance it says `Likely scheduled maintenance`.
+
+With the `hideGamesTabWhenSingle` setting on, the **Games** tab is hidden while
+exactly one game is watched — there is nothing to choose then. With no games
+watched the tab stays: it is the only way to switch one on.
+
+#### Settings tab
+
+All settings are editable from the panel's **Settings** tab and are stored in
+your `~/.config/omarchy/shell.json`.
 
 | Tab label | Key | Default | Effect |
 |---|---|---|---|
-| `Pause polling` | `paused` | `false` | Stop polling entirely and hold the last known status |
-| `Healthy poll (s)` | `healthyInterval` | `300` | Seconds between polls while all servers are online |
-| `Incident poll (s)` | `alertInterval` | `60` | Seconds between polls while an incident is open |
-| `Notify on recovery` | `notifyRecovery` | `true` | Send a desktop notification when all servers come back online |
-| `Count in tooltip` | `detail` | `false` | Append ` - N/7 online` to the tooltip |
+| `Pause polling` | `paused` | `false` | Stop polling entirely and hold the last known status. Resuming forces an immediate refresh |
+| `Healthy poll (s)` | `healthyInterval` | `300` | Seconds between polls while everything is online (clamped to at least 120) |
+| `Incident poll (s)` | `alertInterval` | `60` | Seconds between polls while an incident is open (clamped to at least 30) |
+| `Notify on recovery` | `notifyRecovery` | `true` | Send a desktop notification when a game comes back online |
+| `Notify when a server goes down` | `notifyOutage` | `true` | Send a desktop notification when a monitored server goes down |
+| `Colour bar icon by status` | `colorizeIcon` | `true` | Colour the bar glyph by the current status; off means a plain glyph in every state |
+| `Hide Games tab with one game` | `hideGamesTabWhenSingle` | `false` | Hide the **Games** tab while exactly one game is watched |
+| `Count in tooltip` | `detail` | `false` | Append ` - N/M online` to the tooltip |
+
+`watchedGames` is not a row on this tab: it is controlled from the **Games**
+tab. When the setting is absent, the plugin watches ESO only; an explicitly
+empty list (`[]`) means no game is watched at all.
 
 A new interval takes effect on the next poll; nothing needs restarting. The
 numeric fields are bounded to the same minimums the service clamps to, so a
 value cannot be entered that the service would silently override.
+
+> **Muting is gone in 2.0.** The 1.x `mutedServers` setting is ignored. There
+> is no per-server mute: the plugin watches whole games, and the **Games** tab
+> is the switch.
 
 **Pausing** spends no requests at all, which is the point if you are on a
 metered link or simply do not want the icon to change under you. Resuming
@@ -264,75 +247,118 @@ the state is unambiguous wherever you happen to be looking:
 | Surface | While paused | While live |
 |---|---|---|
 | Bar glyph | Plain foreground, same as the other bar glyphs | Green / amber / red by fleet status |
-| Bar tooltip | `polling paused` | Status count, with `detail` on |
-| Panel header | `Polling paused - N of 7 servers online` | `N of 7 servers online` |
-| Every server row | `paused`, dot in the server name's own colour | That server's state and colour |
+| Bar tooltip | `polling paused` | Problem summary, or the count with `detail` on |
+| Panel header | `Polling paused - N of M servers online` | `N of M servers online` |
+| Every problem row | `paused`, dot in the neutral colour | That server's state and colour |
 
-The per-row change is the important one: a green or red dot next to the word
+The per-row change is the important one: a coloured dot next to the word
 `paused` would be a state claim the plugin has withdrawn, so while paused each
 row's dot and status take the same neutral colour as the server name. Nothing
 on screen can be misread as a live reading. Turning polling back on restores
 the glyph and every row to the appropriate colour on the next refresh.
 
+## Maintenance awareness
+
+A game that is down is not always broken. Each provider publishes the routine
+its game usually keeps, and the plugin uses that as *evidence* — never as
+proof.
+
+| Game | What the plugin knows |
+|---|---|
+| ESO | The weekly maintenance runs on Mondays (UTC) and the window covers the whole day. The site's own message is also read: a message that mentions maintenance (`/maint/i`) is a second, often clearer, piece of evidence |
+| FFXIV | The weekly maintenance runs on Tuesdays from 10:00 UTC (about 02:00 PST). The window is given its longest observed length, 24 hours, because the world status feed carries no message of its own |
+| WoW | The Statuspage's `under_maintenance` state is authoritative — the page says so itself — so no window is needed |
+
+What that means in the UI:
+
+- Inside the window (or with a maintenance message), a down server becomes
+  amber `maintenance` and is worded **likely scheduled maintenance**.
+- Outside the window, a down server stays red `offline` and is worded
+  **potentially unscheduled outage**.
+- The wording is hedged on purpose. A routine is evidence, not proof, and an
+  outage that happens to fall outside the window is not thereby proven
+  unscheduled.
+- A hint never turns a real outage green. Only a fleet that is plainly
+  offline can be red, and only a planned window turns it amber.
+- The **Games** tab says `Likely scheduled maintenance` when every problem of
+  a game is maintenance or scheduled.
+
+## Providers
+
+| Game | What is tracked | Notes |
+|---|---|---|
+| **Elder Scrolls Online** | The 7 server keys `PC-EU`, `PC-NA`, `PC-PTS`, `XBOX-EU`, `XBOX-NA`, `PS4-EU`, `PS4-NA` | A value of `true` is online, `2` is "ongoing issues" (amber, still up), anything else is offline. Rows are grouped by region, and the public test server gets a group of its own |
+| **Final Fantasy XIV** | The 85 Lodestone worlds, plus the optional Login service gate | The world → data-centre map is static and groups the worlds under Aether, Crystal, Dynamis, Primal, Chaos, Light, Materia, Elemental, Gaia, Mana and Meteor. Only status code `1` is verified as online; every other code is currently treated as offline |
+| **World of Warcraft** | The Statuspage's `Realm Status` component, service level only | A realm-level status would need Blizzard OAuth credentials, which are not included, so realm-level detail is out of scope |
+
 ## Request budget
 
-The widget is deliberately frugal, because it polls a small third-party
-endpoint and outages are rare and long.
+The plugin is deliberately frugal, because it polls small third-party
+endpoints and outages are rare and long.
 
 **One poller per shell process.** All networking lives in the plugin's
 `service` kind, which the shell instantiates exactly once. The bar widget
-itself never issues a request, so a three-monitor setup still makes one request
-per interval rather than three.
+itself never issues a request, so a three-monitor setup still makes one
+request per interval rather than three. A single Quickshell `Process` is
+reused for every request, and requests run **one at a time** across all
+providers — a provider with two requests (FFXIV, WoW) runs them sequentially,
+never in parallel.
 
-**Asymmetric cadence.** A healthy machine polls rarely; the frequent cadence is
-spent only while an incident is actually open, which is the only window where
-freshness matters to a user. "Incident" means a monitored server is unhappy, so
-muting the servers you do not play on also keeps the rare cadence in place when
-they are not.
+**Asymmetric cadence.** A healthy provider polls rarely; the frequent cadence
+is spent only while an incident is actually open, which is the only window
+where freshness matters to a user.
 
 | Situation | Interval | Requests/day |
 |---|---|---|
-| All monitored servers online | 300s | 288 |
-| Incident open among monitored servers | 60s | 1440 |
-| Nothing monitored | 300s | 288 |
-| Endpoint unreachable | 60 → 600s backoff | 144 |
+| A provider is healthy | 300s (`healthyInterval`) | 288 |
+| A provider is in an incident | 60s (`alertInterval`) | 1440 |
+| A provider's transport is failing | 60 → 600s backoff | 144 |
 
 **Exponential backoff** on transport failure (60, 120, 240, 480, 600s), so an
-offline network cannot turn the widget into a request flood.
+offline network cannot turn the plugin into a request flood.
 
-**A stale reading never lies.** If a poll fails the last known status is kept
+**A stale reading never lies.** If a poll fails, the last known status is kept
 but the glyph drops to the neutral foreground colour, so a dead endpoint cannot
-read as "all clear". Muted servers are treated the same way: the widget knows
-they are being polled and is choosing not to judge them.
+read as "all clear".
+
+**Pausing** stops every request. Resuming forces an immediate refresh.
 
 ## Privacy and network behaviour
 
 This is a network client, so it is worth being precise about what it sends.
 
-**One endpoint, nothing else.** The only address the plugin ever contacts is:
+**Three sources, nothing else.** The only addresses the plugin ever contacts
+are:
 
 ```
 https://esoserverstatus.net/api/refresh
+https://frontier.ffxiv.com/worldStatus/current_status.json
+https://frontier.ffxiv.com/worldStatus/gate_status.json
+https://worldofwarcraft.statuspage.io/api/v2/status.json
+https://worldofwarcraft.statuspage.io/api/v2/components.json
 ```
 
+The FFXIV login gate is an optional request: if it does not answer, the plugin
+reads on without it.
+
 There is no analytics, no telemetry, no crash reporting, no update check, and
-no home-server-style beacon. The widget never contacts a developer, a package
-registry, or any third party other than the site it displays.
+no home-server-style beacon. The plugin never contacts a developer, a package
+registry, or any third party other than the sites it displays.
 
-**No data is collected, stored, or transmitted.** The plugin reads a public
-status document and renders a colour. It writes no files, keeps no database,
-sends no identifiers, and has no configuration that could be used to report
-anything back. Nothing it learns is transmitted onward.
+**No data is collected, stored, or transmitted.** The plugin reads public
+status documents and renders a colour. It writes no files of its own, keeps no
+database, sends no identifiers, and has no configuration that could be used to
+report anything back. Nothing it learns is transmitted onward.
 
-**What the site can see.** Like any HTTP client, the request necessarily reveals
-your IP address and the `curl` user agent to the site, plus the two headers the
-endpoint requires. The plugin sets no cookies and stores none — `curl` is
-invoked without a cookie jar, so any session cookie in the response is ignored
-and not persisted. There is no way to use this widget without the site seeing
-that your machine contacted it, which is the same exposure as visiting the
-status page yourself.
+**What the sites can see.** Like any HTTP client, the request necessarily
+reveals your IP address and the `curl` user agent to the site, plus the two
+headers the ESO endpoint requires. The plugin sets no cookies and stores none —
+`curl` is invoked without a cookie jar, so any session cookie in the response
+is ignored and not persisted. There is no way to use this widget without the
+sites seeing that your machine contacted them, which is the same exposure as
+visiting the status pages yourself.
 
-**When it contacts the site.** Only while the plugin is installed and enabled,
+**When it contacts the sites.** Only while the plugin is installed and enabled,
 at the cadence in the table above — 300s while healthy, 60s during an incident,
 and backing off to 600s on transport failure. Uninstalling the plugin ends all
 outbound traffic:
@@ -341,16 +367,27 @@ outbound traffic:
 omarchy plugin remove murankar.eso-server-status
 ```
 
-**Right click**, or the link at the foot of the panel, is a separate,
-user-initiated request: it opens <https://esoserverstatus.net/> in your browser
-exactly as clicking the link in this README would. Opening the panel itself is
-not a network request.
+**Right click** is a separate, user-initiated request: it opens the game's
+status page in your browser exactly as clicking the links in this README would.
+Opening the panel itself is not a network request.
 
-**HTTPS only, and no redirects.** The URL is a hardcoded `https://` constant and
-`curl` is invoked without `-L`, so the request cannot be redirected to a
-plaintext or third-party host. Certificate verification stays enabled — `-k` is
-never used — and no credentials are ever sent, since the invocation includes
-neither `--user` nor `--netrc`.
+**HTTPS only, and no redirects.** Every URL is a hardcoded `https://`
+constant and `curl` is invoked without `-L`, so a request cannot be redirected
+to a plaintext or third-party host. Certificate verification stays enabled —
+`-k` is never used — and no credentials are ever sent, since the invocation
+includes neither `--user` nor `--netrc`.
+
+**Bounded responses.** `curl --max-filesize 1048576` caps what the collector
+can be made to buffer, the body is refused before it is parsed if it is longer
+than 65536 characters, and a payload claiming more than 256 rows is rejected
+outright. Every request is bounded by `--max-time 10`, with a 15-second
+watchdog in the service so a request that never reports is failed by hand.
+
+**Plain text only.** Names, groups and messages from a payload are rendered
+with `Text.PlainText` and reduced to a name-shaped alphabet, so a compromised
+endpoint cannot smuggle markup into the UI and cannot make Qt fetch a resource
+of its choosing. Notifications carry a plain-text summary such as
+`0 of 7 servers online - PC-NA likely scheduled maintenance`.
 
 ## Theming
 
@@ -367,12 +404,20 @@ green, orange, and red.
 ## Architecture
 
 ```
-Service.qml    one per shell process; owns the Process, the Timer, and all state
-BarWidget.qml  per bar surface; reads published state, renders, handles input
-Panel.qml      per bar surface; the popout list, a view onto the same service
-Theme.js       hue-aware colour selection from the active theme's palette
-Servers.js     display names and region grouping for the server list
-manifest.json  plugin metadata and the settings schema
+Service.qml     one per shell process; owns the Process, the Timer, and all state
+BarWidget.qml   per bar surface; reads published state, renders, handles input
+Panel.qml       per bar surface; the popout, a view onto the same service
+Theme.js        hue-aware colour selection from the active theme's palette
+providers/      the pure-JS provider core
+  Registry.mjs    the provider list, in the order the panel shows it
+  Normalize.mjs   shared normalization: caps, sanitizing, the verdict
+  Maintenance.mjs the maintenance-window model and the scheduled hints
+  Eso.mjs         the ESO provider
+  Ffxiv.mjs       the FFXIV provider
+  Statuspage.mjs  a provider factory for Statuspage-style pages
+  Wow.mjs         the World of Warcraft provider
+manifest.json   plugin metadata and the settings schema
+tests/          the provider test suite and its fixtures
 ```
 
 The split matters: the widget can be instantiated many times (one per monitor)
@@ -389,14 +434,38 @@ bar widget cannot orphan the live service object. The trade-off is that changes
 to the service itself need `omarchy restart shell` rather than the usual
 automatic reload.
 
+The `.mjs` provider modules are plain ES modules with no imports beyond each
+other, so the same files run under Node (for the tests) and under QML (for the
+plugin). Adding a game is described in
+[Adding a provider](docs/ADDING-A-PROVIDER.md).
+
 ## Development
 
 Changes are recorded in [Patch Notes](Patch-Notes.md), newest version first.
 
 ```bash
-omarchy plugin validate ~/.config/omarchy/plugins/murankar.eso-server-status
-omarchy restart shell        # required after editing Service.qml
+node --test tests/providers.test.js        # 111 provider tests
+omarchy plugin validate .
+omarchy restart shell                       # required after editing Service.qml
 ```
+
+The test suite is pure Node — no QML, no shell, no network — and reads the
+captured payloads under `tests/fixtures/`:
+
+```bash
+node --test tests/providers.test.js
+```
+
+`omarchy plugin validate .` checks the manifest against the schema. If
+`qmllint` is available, it is worth a run over the QML files:
+
+```bash
+qmllint -I /usr/share/omarchy/shell ./*.qml
+```
+
+To look at the panel without a full desktop, the same harness as the test
+suite is what the plugin's own state is built from; `omarchy agent look plugin`
+and the headless Quickshell harness can render the bar widget offscreen.
 
 Bar-widget edits hot-reload on save. Watch the log with:
 
@@ -413,8 +482,20 @@ processes while a poll is in flight.
 
 ## Credits
 
-Data from [esoserverstatus.net](https://esoserverstatus.net/), which is not
-affiliated with ZeniMax Online Studios or Bethesda Softworks.
+Data from:
+
+- [esoserverstatus.net](https://esoserverstatus.net/), which is not affiliated
+  with ZeniMax Online Studios or Bethesda Softworks
+- [frontier.ffxiv.com](https://frontier.ffxiv.com/) and the
+  [Lodestone](https://na.finalfantasyxiv.com/lodestone/worldstatus/), published
+  by Square Enix
+- [worldofwarcraft.statuspage.io](https://worldofwarcraft.statuspage.io/),
+  published by Blizzard Entertainment
+
+Elder Scrolls Online, Final Fantasy XIV and World of Warcraft are trademarks
+of their respective owners. This plugin is a third-party status reader and is
+not affiliated with, endorsed by, or sponsored by ZeniMax Online Studios,
+Bethesda Softworks, Square Enix, or Blizzard Entertainment.
 
 ## License
 

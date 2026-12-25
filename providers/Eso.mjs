@@ -126,7 +126,7 @@ function readRefresh(raw) {
 //
 // The rows are returned in payload order (the order the keys appear in the
 // document), not in panel order. The panel sorts a copy of this list itself
-// (see Servers.js compare), so the service has no opinion about the order
+// (see the compare() above), so the service has no opinion about the order
 // and cannot get it wrong.
 //
 // Returns null for the same reasons readRefresh() does, so a caller can

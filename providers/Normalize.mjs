@@ -4,8 +4,8 @@
 // runs against remote text, so the helpers exist to turn that text into
 // something the UI can render without ever trusting it.
 //
-// The rules mirror the ones the panel already applies to the ESO fleet
-// (see Servers.js): a display name is reduced to a name-shaped alphabet, so
+// The rules mirror the ones the panel already applies to the ESO fleet (see
+// providers/Eso.mjs): a display name is reduced to a name-shaped alphabet, so
 // junk from a compromised endpoint cannot reach a label.
 
 export const MAX_ROWS = 256;

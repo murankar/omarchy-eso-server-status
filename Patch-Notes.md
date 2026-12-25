@@ -7,6 +7,136 @@ for users of that version; the commit history has the implementation detail.
 
 ---
 
+## v2.0.0 — 2026-12-25
+
+A multi-game rewrite. The plugin id, the repository URL and the install path
+are unchanged, so `omarchy plugin update` works exactly as it did before; the
+display name and the capabilities changed.
+
+### Rebrand
+
+- The display name is now **Game Server Status**, in the manifest, in the bar
+  widget and in the panel header.
+- The plugin id stays `murankar.eso-server-status`, the repository stays
+  `github.com/murankar/omarchy-eso-server-status`, and the install path stays
+  `~/.config/omarchy/plugins/murankar.eso-server-status/`. Existing installs
+  are updated in place and keep their listing.
+
+### Multi-game provider architecture
+
+- The plugin now monitors **Elder Scrolls Online**, **Final Fantasy XIV** and
+  **World of Warcraft**, each with its own provider module under `providers/`.
+- A provider describes its own requests, its own limits and how to read them;
+  `Service.qml` only knows how to fetch, how to schedule and how to summarise.
+- All polling shares **one** Quickshell `Process`, and requests run **one at a
+  time** across all providers — including the several requests a single provider
+  makes, which run sequentially. The request count therefore does not depend on
+  how many games are watched or how many panels are open.
+- The provider core is plain ES modules (`.mjs`) with no dependencies, so the
+  same files run under Node for the tests and under QML for the plugin.
+
+### The panel
+
+- **Games** tab: every supported game with a state dot, a one-line state and a
+  switch. The whole row is the switch. Only ESO is watched by default.
+- **Servers** tab: a problems-only monitor. It lists the watched games and, under
+  each, only the servers currently reporting something — offline, in issue, in
+  maintenance, or unknown. A healthy fleet shows `All monitored servers online`.
+- Empty states now say which of several reasons applies: `All monitored
+  servers online`, `No games monitored` (with the hint `Enable a game in the
+  Games tab.`), `Waiting for first update`, `Status unavailable`, `Polling
+  paused`.
+- Clicking a problem row opens that provider's status page in the browser.
+- The tab content is capped in height and scrolls, while the header, the tab
+  row and the version footer stay put. A fleet of 85 worlds no longer grows the
+  card past the screen.
+- The version footer is persistent — it reads the plugin's own manifest and
+  shows on every tab.
+
+### Settings
+
+- New: `notifyOutage` (desktop notification when a monitored server goes
+  down), `colorizeIcon` (colour the bar glyph by status; off means a plain
+  glyph in every state), `hideGamesTabWhenSingle` (hide the **Games** tab while
+  exactly one game is watched).
+- `watchedGames` is controlled from the **Games** tab. When the setting is
+  absent, ESO only is watched; an explicitly empty list means no game is
+  watched at all.
+- **Per-server muting is gone.** The 1.x `mutedServers` setting is ignored, and
+  there is no per-server switch any more: 2.0 watches whole games.
+- The counts in the tooltip, the panel header and the notifications are totals
+  across every watched game, not per game.
+
+### New games
+
+- **Final Fantasy XIV**: the 85 Lodestone worlds, grouped under their data
+  centres by a static world → data-centre map (Aether, Crystal, Dynamis,
+  Primal, Chaos, Light, Materia, Elemental, Gaia, Mana, Meteor), plus the
+  optional Login service gate as its own row.
+- **World of Warcraft**: the Statuspage's `Realm Status` component, at service
+  level. A realm-level status would need Blizzard OAuth credentials, which are
+  not included, so realm-level detail is out of scope.
+- A shared Statuspage provider factory covers WoW and any other Statuspage-style
+  game added later.
+
+### Maintenance awareness
+
+- Each provider may publish its game's routine. ESO publishes a Monday (UTC)
+  all-day window and its site's own message is read for a maintenance notice;
+  FFXIV publishes a Tuesday 10:00 UTC window of up to 24 hours. WoW needs none:
+  the Statuspage's `under_maintenance` state is authoritative.
+- Inside the window, or with a maintenance message, a down server reads amber
+  `maintenance` and is worded **likely scheduled maintenance**.
+- Outside the window, a down server stays red `offline` and is worded
+  **potentially unscheduled outage**.
+- The wording is hedged on purpose: a routine is evidence, not proof. A hint
+  never turns a real outage green, and a fleet that is wholly down inside its
+  window is amber rather than red — a planned window is not an incident.
+- The **Games** tab says `Likely scheduled maintenance` when every problem of a
+  game is maintenance or scheduled.
+
+### Bar widget
+
+- The `colorizeIcon` switch turns the colouring off, leaving a plain glyph in
+  every state.
+- The "no games watched" state stays visible and neutral, because the glyph is
+  the only way back to the **Games** tab.
+- The tooltip summarises the problems across the watched games, joined with
+  ` · ` — `ESO: PC-NA likely scheduled maintenance`, `FFXIV: 5 problems` — and
+  still reports `polling paused`, `no games monitored`, `no servers monitored`
+  and `status unavailable` in that priority order.
+- Right click opens the status page of the first watched game that has
+  problems, falling back to the first watched game and then to the ESO page.
+- The glyph is U+F048B (󰒋).
+
+### Robustness
+
+- Retained and extended: one shared process, a body cap before parsing
+  (`--max-filesize 1048576` and a 65536-character pre-parse guard), a 256-row
+  cap per provider, plain-text rendering of every remote string, the `curl -q`
+  flag that ignores `~/.curlrc`, the 15-second watchdog that fails a request
+  that never reports, stale readings that age out, and exponential backoff on
+  transport failure.
+- A provider's `parse()` is a pure function that returns `null` for anything it
+  cannot believe; a `null` result is a failed poll, never a partial reading.
+  The same is true of a parser that throws.
+- No rich-text fetches: every remote string is rendered as plain text, so a
+  hostile endpoint cannot make Qt fetch a resource of its choosing.
+
+### Notes and known limits
+
+- FFXIV status codes other than `1` are currently treated as offline. The
+  endpoint publishes codes for maintenance windows and for worlds under review
+  that are not yet distinguished, so a planned maintenance still reads as an
+  outage until those codes are confirmed against a live maintenance.
+- WoW is monitored at service level only; realm-level status would require
+  Blizzard API credentials, which are not included.
+- There is no update check yet, and no telemetry of any kind.
+- The old `mutedServers` setting is ignored. Switch games on and off in the
+  **Games** tab instead.
+
+---
+
 ## v1.4.4 — 2026-12-21
 
 - Fix the panel's server list collapsing to an empty card: a text label anchored inside the Servers Column stopped Qt from laying the Column out at all.
