@@ -4,7 +4,9 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
-import "Theme.js" as Theme
+import "core/Theme.mjs" as Theme
+import "core/Settings.mjs" as Settings
+import "core/Verdict.mjs" as Verdict
 import "providers/Registry.mjs" as Registry
 
 BarWidget {
@@ -61,13 +63,8 @@ BarWidget {
 
   // The games the user watches, as provider ids.
   //
-  // Duck-typed, never Array.isArray(). The list crosses a JS realm boundary
-  // on its way in from the shell, and isArray answers false for a real array.
-  // A string is explicitly malformed rather than duck-typed: it has a numeric
-  // length, so the duck-typed read would treat "eso" as the three characters
-  // "e", "s" and "o" and watch nothing at all.
-  //
-  // The rules mirror the service's own:
+  // The rules live in core/Settings.mjs (normalizeWatchedGames) and mirror
+  // the service's own:
   //   - no setting at all (undefined/null) -> ["eso"], so an install that
   //     predates the setting keeps watching the game it always watched.
   //   - a list -> the known ids from it, in registry order.
@@ -77,6 +74,12 @@ BarWidget {
   //     ["eso"], because a malformed setting must not silently disable the
   //     plugin.
   //
+  // The list is duck-typed, never Array.isArray(): it crosses a JS realm
+  // boundary on its way in from the shell, and isArray answers false for a
+  // real array. A string is explicitly malformed rather than duck-typed: it
+  // has a numeric length, so the duck-typed read would treat "eso" as the
+  // three characters "e", "s" and "o" and watch nothing at all.
+  //
   // The service's own copy is the authoritative one: the panel writes its
   // settings straight into the service, so a game the user just switched off
   // in the panel is off here immediately, without waiting for the shell to
@@ -85,32 +88,13 @@ BarWidget {
   // The widget's own copy is the fallback, for the moment before the service
   // has been injected -- or before it has been handed any settings at all.
   readonly property var watchedIds: {
-    var wanted = Object.create(null)
-    var out = []
     var raw = (service && service.settings && service.settings.watchedGames !== undefined)
       ? service.settings.watchedGames
       : (root.settings ? root.settings.watchedGames : undefined)
-    if (raw === undefined || raw === null) return ["eso"]
-    if (typeof raw === "string") return ["eso"]
-    if (typeof raw.length !== "number") return ["eso"]
-
-    for (var i = 0; i < raw.length; i++) wanted[String(raw[i])] = true
-
-    // Registry order, not setting order: the order the user wrote is not a
-    // meaningful order, and the registry order is the one the panel shows.
-    for (var p = 0; p < root.providers.length; p++) {
-      var id = root.providers[p].id
-      if (wanted[id] === true) out.push(id)
-    }
-    return out
+    return Settings.normalizeWatchedGames(raw, root.providers)
   }
 
-  readonly property var watchedSet: {
-    var set = Object.create(null)
-    var list = root.watchedIds
-    for (var i = 0; i < list.length; i++) set[list[i]] = true
-    return set
-  }
+  readonly property var watchedSet: Settings.watchedSet(root.watchedIds)
 
   // True when the user has turned every game off.
   //
@@ -130,25 +114,6 @@ BarWidget {
   // Tooltip
   // -------------------------------------------------------------------------
 
-  // The wording for one problem row.
-  //
-  // The hint comes first, because it is the more specific word: a row that
-  // is down during the game's maintenance window is "likely scheduled
-  // maintenance", and one that is down outside it is a "potentially
-  // unscheduled outage". Both are hedges on purpose -- the routine is
-  // evidence, not proof, and the wording says so.
-  //
-  // A row with no hint falls back to its state, which is what the service
-  // said about it.
-  function problemStateText(state, hint) {
-    if (hint === "scheduled") return "likely scheduled maintenance"
-    if (hint === "unscheduled") return "potentially unscheduled outage"
-    if (state === "offline") return "offline"
-    if (state === "issues") return "ongoing issues"
-    if (state === "maintenance") return "maintenance"
-    return "unknown"
-  }
-
   // The problem summary for the games being watched.
   //
   // One entry per watched game that has problems, in registry order, joined
@@ -156,46 +121,12 @@ BarWidget {
   // problem names it; a game with several only counts them, because naming
   // five worlds in a tooltip is not a summary.
   //
-  // The labels come from the endpoint's own payload, so they are plain text
-  // and are never rendered as markup.
-  readonly property string problemSummary: {
-    var entries = []
-    var watched = root.watchedSet
-    var states = root.providerStates
-    var provider
-    var state
-    var problems
-    var problem
-    var shortName
-    var label
-    var problemState
-    var hint
-    var p
-
-    for (p = 0; p < root.providers.length; p++) {
-      provider = root.providers[p]
-      if (!provider) continue
-      if (watched[provider.id] !== true) continue
-
-      state = states[provider.id]
-      if (!state || !state.result) continue
-      problems = state.result.problems
-      if (!problems || typeof problems.length !== "number" || problems.length === 0) continue
-
-      shortName = String(provider.shortName || provider.id)
-      if (problems.length === 1) {
-        problem = problems[0]
-        if (!problem) continue
-        label = String(problem.label === undefined ? "" : problem.label)
-        problemState = String(problem.state === undefined ? "unknown" : problem.state)
-        hint = String(problem.hint || "")
-        entries.push(shortName + ": " + label + " " + root.problemStateText(problemState, hint))
-      } else {
-        entries.push(shortName + ": " + problems.length + " problems")
-      }
-    }
-    return entries.join(" · ")
-  }
+  // The wording lives in core/Verdict.mjs (problemSummary), so the tooltip
+  // and the panel's rows cannot drift apart. The labels come from the
+  // endpoint's own payload, so they are plain text and are never rendered as
+  // markup.
+  readonly property string problemSummary: Verdict.problemSummary(
+    root.providers, root.watchedSet, root.providerStates)
 
   // The tooltip suffix.
   //
@@ -210,29 +141,27 @@ BarWidget {
   //
   // Paused outranks the count: "polling paused" is the honest reading even
   // with detail on, because the count is last-known rather than current.
-  // Nothing-monitored outranks detail for the same reason: there is no count
-  // to be more specific about. Stale does too: a count from a reading that
-  // has aged out is not a current count.
+  // Nothing-monitored outranks detail for the same reason: there is no count to
+  // be more specific about. Stale does too: a count from a reading that has
+  // aged out is not a current count.
   //
   // Problems outrank the count, because a count says how many are down while
   // the summary says which ones and why.
-  readonly property string statusSuffix: root.paused
-    ? "polling paused"
-    : (root.noGamesWatched
-      ? "no games monitored"
-      : (root.nothingMonitored
-        ? "no servers monitored"
-        : (root.stale
-          ? "status unavailable"
-          : (root.problemSummary.length > 0
-            ? root.problemSummary
-            : (setting("detail", false) && root.onlineCount >= 0
-              ? root.onlineCount + "/" + root.totalCount + " online"
-              : "")))))
+  //
+  // The chain itself lives in core/Verdict.mjs (barStatusSuffix), so the
+  // tooltip and the panel's wording cannot drift apart.
+  readonly property string statusSuffix: Verdict.barStatusSuffix({
+    paused: root.paused,
+    noGamesWatched: root.noGamesWatched,
+    nothingMonitored: root.nothingMonitored,
+    stale: root.stale,
+    problemSummary: root.problemSummary,
+    detail: !!setting("detail", false),
+    onlineCount: root.onlineCount,
+    totalCount: root.totalCount,
+  })
 
-  readonly property string tooltipText: root.statusSuffix.length > 0
-    ? "Game Server Status - " + root.statusSuffix
-    : "Game Server Status"
+  readonly property string tooltipText: Verdict.tooltipText(root.statusSuffix)
 
   // -------------------------------------------------------------------------
   // Colours

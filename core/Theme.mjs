@@ -18,7 +18,7 @@ var BANDS = {
   red: [[345, 360], [0, 14]]
 }
 
-function parsePalette(raw) {
+export function parsePalette(raw) {
   var colors = {}
   var lines = String(raw || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
@@ -58,7 +58,7 @@ function inBand(hue, ranges) {
 }
 
 // First candidate whose palette entry exists and actually reads as `band`.
-function pick(palette, candidates, band, fallback) {
+export function pick(palette, candidates, band, fallback) {
   var ranges = BANDS[band] || []
   for (var i = 0; i < candidates.length; i++) {
     var rgb = toRgb(palette[candidates[i]])

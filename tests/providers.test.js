@@ -27,16 +27,23 @@ import { fileURLToPath } from "node:url";
 import {
   MAX_ROWS,
   MAX_BODY_CHARS,
+  MAX_GROUPS,
+  PROVIDER_API_VERSION,
   plain,
   safeMessage,
   computeState,
   finalize,
 } from "../providers/Normalize.mjs";
 import { esoProvider, parseEso, parseEsoRows } from "../providers/Eso.mjs";
-import { ffxivProvider, parseFfxiv, WORLD_DC } from "../providers/Ffxiv.mjs";
+import { ffxivProvider, parseFfxiv, WORLD_DC, DC_ORDER } from "../providers/Ffxiv.mjs";
 import { statuspageProvider, parseStatuspage } from "../providers/Statuspage.mjs";
 import { wowProvider } from "../providers/Wow.mjs";
-import { providers as registry, byId } from "../providers/Registry.mjs";
+import {
+  providers as registry,
+  allProviders,
+  byId,
+  isCompatible,
+} from "../providers/Registry.mjs";
 import {
   applyMaintenance,
   inMaintenanceWindow,
@@ -53,6 +60,11 @@ const FIXTURES = {
   eso: "eso-refresh.json",
   ffxivCurrent: "ffxiv-current-status.json",
   ffxivGate: "ffxiv-gate-status.json",
+  // The status codes that are not "online": a world under maintenance, a
+  // world at a code the mapping does not know, and a closed gate.
+  ffxivCurrentMaintenance: "ffxiv-current-maintenance.json",
+  ffxivCurrentUnknown: "ffxiv-current-unknown.json",
+  ffxivGateClosed: "ffxiv-gate-closed.json",
   wowStatus: "wow-status.json",
   wowComponents: "wow-components.json",
 };
@@ -67,10 +79,10 @@ async function loadFixture(name) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. All five fixtures exist and parse as JSON
+// 1. Every fixture exists and parses as JSON
 // ---------------------------------------------------------------------------
 
-test("all five fixture files exist", () => {
+test("every fixture file exists", () => {
   for (const [key, name] of Object.entries(FIXTURES)) {
     const p = fixturePath(name);
     assert.ok(
@@ -80,7 +92,7 @@ test("all five fixture files exist", () => {
   }
 });
 
-test("all five fixtures parse as JSON", async () => {
+test("every fixture parses as JSON", async () => {
   for (const [key, name] of Object.entries(FIXTURES)) {
     const raw = await readFile(fixturePath(name), "utf8");
     let parsed;
@@ -266,6 +278,12 @@ function ffxivPayload(mutate) {
   return JSON.stringify(data);
 }
 
+// The payload of one of the FFXIV status fixtures, as the raw text the
+// provider would receive.
+function ffxivFixturePayload(key) {
+  return JSON.stringify(FIXTURE_DATA[key]);
+}
+
 function wowPayloads(mutateComponents, mutateStatus) {
   const components = clone(FIXTURE_DATA.wowComponents);
   const status = clone(FIXTURE_DATA.wowStatus);
@@ -279,6 +297,9 @@ const FIXTURE_DATA = {
   eso: null,
   ffxivCurrent: null,
   ffxivGate: null,
+  ffxivCurrentMaintenance: null,
+  ffxivCurrentUnknown: null,
+  ffxivGateClosed: null,
   wowStatus: null,
   wowComponents: null,
 };
@@ -289,6 +310,9 @@ before(async () => {
   FIXTURE_DATA.eso = await loadFixture(FIXTURES.eso);
   FIXTURE_DATA.ffxivCurrent = await loadFixture(FIXTURES.ffxivCurrent);
   FIXTURE_DATA.ffxivGate = await loadFixture(FIXTURES.ffxivGate);
+  FIXTURE_DATA.ffxivCurrentMaintenance = await loadFixture(FIXTURES.ffxivCurrentMaintenance);
+  FIXTURE_DATA.ffxivCurrentUnknown = await loadFixture(FIXTURES.ffxivCurrentUnknown);
+  FIXTURE_DATA.ffxivGateClosed = await loadFixture(FIXTURES.ffxivGateClosed);
   FIXTURE_DATA.wowStatus = await loadFixture(FIXTURES.wowStatus);
   FIXTURE_DATA.wowComponents = await loadFixture(FIXTURES.wowComponents);
 });
@@ -496,6 +520,7 @@ test("ESO provider object has the documented shape", () => {
   assert.equal(esoProvider.name, "Elder Scrolls Online");
   assert.equal(esoProvider.shortName, "ESO");
   assert.equal(esoProvider.siteUrl, "https://esoserverstatus.net/");
+  assert.equal(esoProvider.apiVersion, PROVIDER_API_VERSION);
   assert.equal(esoProvider.maxRows, 256);
   assert.equal(esoProvider.maxBodyChars, 65536);
   assert.equal(typeof esoProvider.parse, "function");
@@ -751,6 +776,7 @@ test("FFXIV provider object has the documented shape", () => {
   assert.equal(ffxivProvider.name, "Final Fantasy XIV");
   assert.equal(ffxivProvider.shortName, "FFXIV");
   assert.equal(ffxivProvider.siteUrl, "https://na.finalfantasyxiv.com/lodestone/worldstatus/");
+  assert.equal(ffxivProvider.apiVersion, PROVIDER_API_VERSION);
   assert.equal(ffxivProvider.maxRows, 256);
   assert.equal(ffxivProvider.maxBodyChars, 65536);
   assert.equal(typeof ffxivProvider.parse, "function");
@@ -774,7 +800,72 @@ test("FFXIV the world map covers every world in the fixture", () => {
   assert.equal(Object.keys(WORLD_DC).length, 85);
 });
 
-test("FFXIV one world offline gives one problem and orange", () => {
+test("FFXIV the maintenance fixture gives one maintenance problem", () => {
+  const result = parseFfxiv({
+    current: ffxivFixturePayload("ffxivCurrentMaintenance"),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result, "the maintenance fixture should parse");
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 84);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 1);
+
+  const problem = result.problems[0];
+  assert.equal(problem.key, "Gilgamesh");
+  assert.equal(problem.label, "Gilgamesh");
+  assert.equal(problem.group, "Aether");
+  assert.equal(problem.state, "maintenance");
+});
+
+test("FFXIV the unknown fixture gives one maintenance and one unknown problem", () => {
+  const result = parseFfxiv({
+    current: ffxivFixturePayload("ffxivCurrentUnknown"),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result, "the unknown fixture should parse");
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 83);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 2);
+
+  const byKey = new Map(result.problems.map((p) => [p.key, p]));
+  assert.equal(byKey.get("Gilgamesh").state, "maintenance");
+  assert.equal(byKey.get("Gilgamesh").group, "Aether");
+  assert.equal(byKey.get("Zalera").state, "unknown");
+  assert.equal(byKey.get("Zalera").group, "Crystal");
+});
+
+test("FFXIV the closed gate fixture adds a Login service problem", () => {
+  const result = parseFfxiv({
+    current: ffxivFixturePayload("ffxivCurrent"),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGateClosed),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.problems.length, 1);
+
+  const problem = result.problems[0];
+  assert.equal(problem.key, "gate");
+  assert.equal(problem.label, "Login service");
+  assert.equal(problem.group, "Login");
+  assert.equal(problem.state, "unknown");
+});
+
+test("FFXIV the all-online fixture is unchanged by the new mapping", () => {
+  const result = parseFfxiv({
+    current: ffxivFixturePayload("ffxivCurrent"),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "green");
+  assert.equal(result.onlineCount, 85);
+  assert.equal(result.totalCount, 85);
+  assert.deepEqual(result.problems, []);
+});
+
+test("FFXIV a world under maintenance gives one problem and orange", () => {
+  // Code 3 is Maintenance in the Lodestone's own legend.
   const result = parseFfxiv({
     current: ffxivPayload((d) => {
       d.Gilgamesh = 3;
@@ -791,10 +882,62 @@ test("FFXIV one world offline gives one problem and orange", () => {
   assert.equal(problem.key, "Gilgamesh");
   assert.equal(problem.label, "Gilgamesh");
   assert.equal(problem.group, "Aether");
-  assert.equal(problem.state, "offline");
+  assert.equal(problem.state, "maintenance");
 });
 
-test("FFXIV all worlds offline is red with 85 problems and no Other group", () => {
+test("FFXIV a world in partial maintenance is also maintenance", () => {
+  // Code 2 is Partial Maintenance in the Lodestone's own legend. The world
+  // is being worked on, which is a maintenance and not an outage.
+  const result = parseFfxiv({
+    current: ffxivPayload((d) => {
+      d.Gilgamesh = 2;
+    }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 84);
+  assert.equal(result.problems.length, 1);
+  assert.equal(result.problems[0].key, "Gilgamesh");
+  assert.equal(result.problems[0].state, "maintenance");
+});
+
+test("FFXIV an unknown status code is unknown, and is a problem", () => {
+  // A code the mapping does not know is never a healthy world, and never a
+  // plain outage: it is an unreadable reading, which is worth showing.
+  const result = parseFfxiv({
+    current: ffxivPayload((d) => {
+      d.Gilgamesh = 9;
+    }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 84);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 1);
+
+  const problem = result.problems[0];
+  assert.equal(problem.key, "Gilgamesh");
+  assert.equal(problem.group, "Aether");
+  assert.equal(problem.state, "unknown");
+});
+
+test("FFXIV every unknown status code is unknown, never online", () => {
+  for (const code of [0, 4, 7, 99, -1]) {
+    const result = parseFfxiv({
+      current: ffxivPayload((d) => {
+        d.Gilgamesh = code;
+      }),
+      gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+    });
+    assert.ok(result, `code ${code} should still parse`);
+    assert.equal(result.onlineCount, 84, `code ${code} must not count as online`);
+    assert.equal(result.problems[0].state, "unknown", `code ${code} should be unknown`);
+  }
+});
+
+test("FFXIV all worlds at an unknown code is orange with 85 problems", () => {
   const result = parseFfxiv({
     current: ffxivPayload((d) => {
       for (const key of Object.keys(d)) d[key] = 0;
@@ -802,20 +945,40 @@ test("FFXIV all worlds offline is red with 85 problems and no Other group", () =
     gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
   });
   assert.ok(result);
-  assert.equal(result.status, "red");
+  // An unreadable fleet is not a plain outage: "unknown" is not "offline",
+  // so the bar is amber rather than red.
+  assert.equal(result.status, "orange");
   assert.equal(result.onlineCount, 0);
   assert.equal(result.totalCount, 85);
   assert.equal(result.problems.length, 85);
   for (const problem of result.problems) {
+    assert.equal(problem.state, "unknown");
     assert.ok(problem.group, `problem ${problem.key} has an empty group`);
     assert.notEqual(problem.group, "Other", `problem ${problem.key} fell through to "Other"`);
   }
 });
 
-test("FFXIV a failed gate adds a Login service problem", () => {
+test("FFXIV all worlds under maintenance is orange with 85 problems", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload((d) => {
+      for (const key of Object.keys(d)) d[key] = 3;
+    }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.equal(result.status, "orange");
+  assert.equal(result.onlineCount, 0);
+  assert.equal(result.totalCount, 85);
+  assert.equal(result.problems.length, 85);
+  for (const problem of result.problems) {
+    assert.equal(problem.state, "maintenance");
+  }
+});
+
+test("FFXIV a closed gate adds a Login service problem", () => {
   const result = parseFfxiv({
     current: ffxivPayload(),
-    gate: JSON.stringify({ status: 0 }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGateClosed),
   });
   assert.ok(result);
   assert.equal(result.status, "orange");
@@ -827,7 +990,22 @@ test("FFXIV a failed gate adds a Login service problem", () => {
   assert.equal(problem.key, "gate");
   assert.equal(problem.label, "Login service");
   assert.equal(problem.group, "Login");
-  assert.equal(problem.state, "offline");
+  // The gate is closed, but nothing in the feed says why, so the row is
+  // "unknown" rather than a plain outage.
+  assert.equal(problem.state, "unknown");
+});
+
+test("FFXIV a closed gate is not counted in any data centre", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGateClosed),
+  });
+  assert.ok(result);
+  const total = result.groups.reduce((sum, group) => sum + group.total, 0);
+  const online = result.groups.reduce((sum, group) => sum + group.online, 0);
+  assert.equal(total, result.totalCount);
+  assert.equal(online, result.onlineCount);
+  assert.equal(result.groups.length, DC_ORDER.length);
 });
 
 test("FFXIV a healthy gate adds no problem", () => {
@@ -877,6 +1055,252 @@ test("FFXIV returns null for more than 256 worlds", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 9b. The per-data-centre summary
+//
+// A group is a heading with a count under it. FFXIV is the one provider that
+// reports them, because the Lodestone's worlds are grouped by data centre and
+// nothing else in the panel knows that grouping.
+// ---------------------------------------------------------------------------
+
+test("FFXIV reports a group per data centre, in the fixed order", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.ok(Array.isArray(result.groups));
+  assert.deepEqual(
+    result.groups.map((g) => g.key),
+    DC_ORDER,
+  );
+  assert.deepEqual(
+    result.groups.map((g) => g.label),
+    DC_ORDER,
+  );
+});
+
+test("FFXIV the all-online fixture gives every data centre its own count", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  const byKey = new Map(result.groups.map((g) => [g.key, g]));
+
+  // The counts come from the static map: eight worlds per data centre,
+  // except Materia, which has five.
+  assert.equal(byKey.get("Aether").total, 8);
+  assert.equal(byKey.get("Aether").online, 8);
+  assert.equal(byKey.get("Crystal").total, 8);
+  assert.equal(byKey.get("Crystal").online, 8);
+  assert.equal(byKey.get("Dynamis").total, 8);
+  assert.equal(byKey.get("Dynamis").online, 8);
+  assert.equal(byKey.get("Primal").total, 8);
+  assert.equal(byKey.get("Primal").online, 8);
+  assert.equal(byKey.get("Chaos").total, 8);
+  assert.equal(byKey.get("Chaos").online, 8);
+  assert.equal(byKey.get("Light").total, 8);
+  assert.equal(byKey.get("Light").online, 8);
+  assert.equal(byKey.get("Materia").total, 5);
+  assert.equal(byKey.get("Materia").online, 5);
+  assert.equal(byKey.get("Elemental").total, 8);
+  assert.equal(byKey.get("Elemental").online, 8);
+  assert.equal(byKey.get("Gaia").total, 8);
+  assert.equal(byKey.get("Gaia").online, 8);
+  assert.equal(byKey.get("Mana").total, 8);
+  assert.equal(byKey.get("Mana").online, 8);
+  assert.equal(byKey.get("Meteor").total, 8);
+  assert.equal(byKey.get("Meteor").online, 8);
+});
+
+test("FFXIV the group counts add up to the world counts", () => {
+  const result = parseFfxiv({
+    current: ffxivPayload(),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  const online = result.groups.reduce((sum, g) => sum + g.online, 0);
+  const total = result.groups.reduce((sum, g) => sum + g.total, 0);
+  assert.equal(online, result.onlineCount);
+  assert.equal(total, result.totalCount);
+  assert.equal(total, 85);
+});
+
+test("FFXIV a data centre keeps its fully online worlds in the count", () => {
+  // Aether has eight worlds and only Gilgamesh is down: the other seven are
+  // still counted, and the heading is still there.
+  const result = parseFfxiv({
+    current: ffxivPayload((d) => {
+      d.Gilgamesh = 3;
+    }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  const aether = result.groups.find((g) => g.key === "Aether");
+  assert.ok(aether, "Aether should still be listed");
+  assert.equal(aether.total, 8);
+  assert.equal(aether.online, 7);
+
+  // The other data centres are untouched.
+  const crystal = result.groups.find((g) => g.key === "Crystal");
+  assert.equal(crystal.online, 8);
+  assert.equal(crystal.total, 8);
+});
+
+test("FFXIV the maintenance fixture shows one maintenance world in its data centre", () => {
+  const result = parseFfxiv({
+    current: ffxivFixturePayload("ffxivCurrentMaintenance"),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  const aether = result.groups.find((g) => g.key === "Aether");
+  assert.ok(aether);
+  assert.equal(aether.total, 8);
+  assert.equal(aether.online, 7);
+  assert.equal(result.onlineCount, 84);
+});
+
+test("FFXIV an unknown code leaves its data centre's count down, but not out", () => {
+  const result = parseFfxiv({
+    current: ffxivFixturePayload("ffxivCurrentUnknown"),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  const aether = result.groups.find((g) => g.key === "Aether");
+  const crystal = result.groups.find((g) => g.key === "Crystal");
+  assert.equal(aether.total, 8);
+  assert.equal(aether.online, 7);
+  assert.equal(crystal.total, 8);
+  assert.equal(crystal.online, 7);
+});
+
+test("FFXIV a world outside the map is grouped under Other", () => {
+  const result = parseFfxiv({
+    current: JSON.stringify({ Newworld: 1, Gilgamesh: 1 }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  const other = result.groups.find((g) => g.key === "Other");
+  assert.ok(other, "a world outside the map should be grouped under Other");
+  assert.equal(other.total, 1);
+  assert.equal(other.online, 1);
+  // "Other" is not one of the known data centres, so it comes last.
+  assert.equal(result.groups[result.groups.length - 1].key, "Other");
+});
+
+test("FFXIV a data centre with no worlds is not listed at all", () => {
+  const result = parseFfxiv({
+    current: JSON.stringify({ Gilgamesh: 1, Cactuar: 1 }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(result);
+  assert.deepEqual(
+    result.groups.map((g) => g.key),
+    ["Aether"],
+  );
+});
+
+test("the other providers report no groups", () => {
+  const eso = parseEso({ refresh: esoPayload() });
+  assert.ok(eso);
+  assert.deepEqual(eso.groups, []);
+
+  const wow = wowProvider.parse(wowPayloads());
+  assert.ok(wow);
+  assert.deepEqual(wow.groups, []);
+});
+
+// -- 9c. finalize() and the groups ------------------------------------------
+
+test("finalize always reports a groups list", () => {
+  const result = finalize({ onlineCount: 1, totalCount: 1, problems: [] });
+  assert.ok(result);
+  assert.deepEqual(result.groups, []);
+});
+
+test("finalize keeps a well formed group", () => {
+  const result = finalize({
+    onlineCount: 1,
+    totalCount: 2,
+    problems: [],
+    groups: [{ key: "Aether", label: "Aether", online: 1, total: 2 }],
+  });
+  assert.ok(result);
+  assert.equal(result.groups.length, 1);
+  assert.deepEqual(result.groups[0], {
+    key: "Aether",
+    label: "Aether",
+    online: 1,
+    total: 2,
+  });
+});
+
+test("finalize drops a malformed group", () => {
+  const bad = [
+    { key: "a", label: "A", online: -1, total: 2 },
+    { key: "a", label: "A", online: 3, total: 2 },
+    { key: "a", label: "A", online: 1.5, total: 2 },
+    { key: "a", label: "A", online: "1", total: 2 },
+    { key: "a", label: "A", online: 1, total: "2" },
+    { key: "a", label: "A", online: 1, total: 2.5 },
+    { key: "a", label: "A", online: 1, total: -2 },
+    { key: "a", label: "A", online: null, total: 2 },
+    { key: "a", label: "A", total: 2 },
+    { key: "a", label: "A", online: 1 },
+    { key: "a", label: "A", online: NaN, total: 2 },
+    { key: "a", label: "A", online: Infinity, total: 2 },
+    null,
+    "not a group",
+    42,
+  ];
+  for (const group of bad) {
+    const result = finalize({
+      onlineCount: 1,
+      totalCount: 2,
+      problems: [],
+      groups: [group],
+    });
+    assert.ok(result, "a malformed group must not fail the reading");
+    assert.deepEqual(
+      result.groups,
+      [],
+      `group ${JSON.stringify(group)} should have been dropped`,
+    );
+  }
+});
+
+test("finalize sanitizes the group key and label", () => {
+  const result = finalize({
+    onlineCount: 1,
+    totalCount: 2,
+    problems: [],
+    groups: [{ key: "<b>Aether</b>", label: "<i>Aether</i>", online: 1, total: 2 }],
+  });
+  assert.ok(result);
+  assert.equal(result.groups[0].key, "bAetherb");
+  assert.equal(result.groups[0].label, "iAetheri");
+});
+
+test("finalize caps the group list", () => {
+  assert.equal(MAX_GROUPS, 64);
+  const groups = [];
+  for (let i = 0; i < 200; i++) {
+    groups.push({ key: `g${i}`, label: `G${i}`, online: 1, total: 1 });
+  }
+  const result = finalize({ onlineCount: 1, totalCount: 1, problems: [], groups });
+  assert.ok(result);
+  assert.equal(result.groups.length, MAX_GROUPS);
+});
+
+test("finalize ignores a groups value that is not a list", () => {
+  for (const groups of [null, undefined, "groups", 42, { length: 3 }]) {
+    const result = finalize({ onlineCount: 1, totalCount: 1, problems: [], groups });
+    assert.ok(result);
+    assert.deepEqual(result.groups, []);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 10. WoW provider
 // ---------------------------------------------------------------------------
 
@@ -895,6 +1319,7 @@ test("WoW provider object has the documented shape", () => {
   assert.equal(wowProvider.name, "World of Warcraft");
   assert.equal(wowProvider.shortName, "WoW");
   assert.equal(wowProvider.siteUrl, "https://worldofwarcraft.statuspage.io/");
+  assert.equal(wowProvider.apiVersion, PROVIDER_API_VERSION);
   assert.equal(wowProvider.maxRows, 256);
   assert.equal(wowProvider.maxBodyChars, 65536);
   assert.equal(typeof wowProvider.parse, "function");
@@ -1089,6 +1514,85 @@ test("Registry lists the providers in order", () => {
   );
 });
 
+test("every registry provider carries the current API version", () => {
+  assert.equal(PROVIDER_API_VERSION, 2);
+  for (const provider of registry) {
+    assert.equal(
+      provider.apiVersion,
+      PROVIDER_API_VERSION,
+      `${provider.id} should carry apiVersion ${PROVIDER_API_VERSION}`,
+    );
+  }
+});
+
+test("every provider of the raw list carries the current API version", () => {
+  assert.ok(Array.isArray(allProviders));
+  assert.equal(allProviders.length, 3);
+  for (const provider of allProviders) {
+    assert.equal(
+      provider.apiVersion,
+      PROVIDER_API_VERSION,
+      `${provider.id} should carry apiVersion ${PROVIDER_API_VERSION}`,
+    );
+    assert.equal(
+      isCompatible(provider),
+      true,
+      `${provider.id} should be compatible`,
+    );
+  }
+});
+
+test("a provider with an unknown API version is rejected", () => {
+  for (const apiVersion of [undefined, null, 0, 1, 3, "2", "two", {}]) {
+    const provider = { id: "x", apiVersion, parse: () => null };
+    assert.equal(
+      isCompatible(provider),
+      false,
+      `apiVersion ${JSON.stringify(apiVersion)} should be rejected`,
+    );
+  }
+});
+
+test("a provider with no API version at all is rejected", () => {
+  const provider = { id: "x", parse: () => null };
+  assert.equal(isCompatible(provider), false);
+});
+
+test("a malformed provider is rejected", () => {
+  assert.equal(isCompatible(null), false);
+  assert.equal(isCompatible(undefined), false);
+  assert.equal(isCompatible("not a provider"), false);
+  assert.equal(isCompatible(42), false);
+  assert.equal(isCompatible([]), false);
+  assert.equal(isCompatible({}), false);
+  // A missing id.
+  assert.equal(isCompatible({ apiVersion: PROVIDER_API_VERSION, parse: () => null }), false);
+  // An id that is not a string.
+  assert.equal(
+    isCompatible({ id: 7, apiVersion: PROVIDER_API_VERSION, parse: () => null }),
+    false,
+  );
+  // An empty id.
+  assert.equal(
+    isCompatible({ id: "", apiVersion: PROVIDER_API_VERSION, parse: () => null }),
+    false,
+  );
+  // A parse that is not a function.
+  assert.equal(
+    isCompatible({ id: "x", apiVersion: PROVIDER_API_VERSION, parse: "nope" }),
+    false,
+  );
+  assert.equal(
+    isCompatible({ id: "x", apiVersion: PROVIDER_API_VERSION }),
+    false,
+  );
+});
+
+test("a provider of the current API version and the right shape is accepted", () => {
+  const provider = { id: "x", apiVersion: PROVIDER_API_VERSION, parse: () => null };
+  assert.equal(isCompatible(provider), true);
+});
+
 test("Registry providers have unique ids and the required fields", () => {
   const ids = new Set();
   for (const provider of registry) {
@@ -1193,7 +1697,9 @@ function at(iso) {
 const ESO_MONDAY_12 = at("2026-12-21T12:00:00Z");
 const ESO_TUESDAY_12 = at("2026-12-22T12:00:00Z");
 
-// The FFXIV maintenance window: Tuesday (day 2, UTC) from 10:00 UTC, 24h.
+// Timestamps inside and outside the weekday the old FFXIV window used to
+// occupy. FFXIV no longer publishes one (its feed says "maintenance" in its
+// own codes), so these are simply fixed moments the tests can agree on.
 const FFXIV_TUE_1000 = at("2026-12-22T10:00:00Z");
 const FFXIV_TUE_0959 = at("2026-12-22T09:59:00Z");
 const FFXIV_WED_0959 = at("2026-12-23T09:59:00Z");
@@ -1290,12 +1796,15 @@ test("ESO's window covers the whole of Monday, hour by hour", () => {
   assert.equal(inMaintenanceWindow(esoProvider, at("2026-12-22T00:00:00Z")), false);
 });
 
-test("FFXIV's window opens at Tuesday 10:00 UTC and runs for 24 hours", () => {
-  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_TUE_1000), true);
+test("FFXIV publishes no windows, so the clock never puts it in one", () => {
+  // FFXIV used to carry a Tuesday 10:00 UTC window here. It was removed:
+  // the feed's own codes say maintenance outright, and there is no code
+  // that means a world is offline, so the window had nothing left to retag.
+  // The timestamps are kept as witnesses: with no metadata, Tuesday 10:00
+  // UTC is the same as any other moment.
+  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_TUE_1000), false);
   assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_TUE_0959), false);
-  // Still inside on Wednesday: the window is 24 hours long, so it crosses
-  // midnight.
-  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_WED_0959), true);
+  assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_WED_0959), false);
   assert.equal(inMaintenanceWindow(ffxivProvider, FFXIV_WED_1000), false);
 });
 
@@ -1481,27 +1990,41 @@ test("FFXIV's message is never read, because it publishes none", () => {
     }),
   });
   assert.ok(parsed);
-  // Wednesday 10:00 UTC is outside FFXIV's window, and the reading carries
-  // no message of its own, so nothing can excuse the outage.
+  // FFXIV has no maintenance metadata at all, so nothing about the reading
+  // is corroborated or second-guessed: the model hands it back as it came.
   const result = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_1000);
   assert.ok(result);
-  assert.equal(result.status, "red", "FFXIV has no message to corroborate anything");
+  assert.equal(result.status, "orange", "FFXIV has no message to corroborate anything");
   for (const problem of result.problems) {
-    assert.equal(problem.state, "offline");
-    assert.equal(problem.hint, "unscheduled");
+    // The feed says the status is not one this mapping knows, and that is
+    // what is shown: a clock cannot turn an unreadable reading into an
+    // outage, and it cannot turn it into a scheduled window either.
+    assert.equal(problem.state, "unknown");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(problem, "hint"),
+      false,
+      "an unknown reading gets no hint",
+    );
   }
 });
 
 // -- 13e. FFXIV -------------------------------------------------------------
+//
+// The Lodestone publishes no "the world is down" code: its three codes are
+// Online, Partial Maintenance and Maintenance. So a FFXIV world is never
+// plainly offline, and with no maintenance metadata the model leaves the
+// reading exactly as it was parsed: what the feed says is what is shown, at
+// every hour of every day. These tests pin that, at the timestamps the old
+// Tuesday window used to occupy.
 
-test("FFXIV all-worlds-offline inside the window is maintenance, orange", () => {
+test("FFXIV all worlds under maintenance keeps the state the feed gave it", () => {
   const parsed = parseFfxiv({
     current: ffxivPayload((d) => {
-      for (const key of Object.keys(d)) d[key] = 0;
+      for (const key of Object.keys(d)) d[key] = 3;
     }),
   });
   assert.ok(parsed);
-  assert.equal(parsed.status, "red");
+  assert.equal(parsed.status, "orange");
 
   const result = applyMaintenance(parsed, ffxivProvider, FFXIV_TUE_1000);
   assert.ok(result);
@@ -1511,61 +2034,82 @@ test("FFXIV all-worlds-offline inside the window is maintenance, orange", () => 
   assert.equal(result.problems.length, 85);
   for (const problem of result.problems) {
     assert.equal(problem.state, "maintenance");
-    assert.equal(problem.hint, "scheduled");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(problem, "hint"),
+      false,
+      "the feed already said maintenance, so no hint is needed",
+    );
   }
 });
 
-test("FFXIV all-worlds-offline outside the window is offline, red", () => {
+test("FFXIV all worlds at an unknown code is not turned into an outage", () => {
   const parsed = parseFfxiv({
     current: ffxivPayload((d) => {
       for (const key of Object.keys(d)) d[key] = 0;
     }),
   });
+  assert.ok(parsed);
+  assert.equal(parsed.status, "orange");
+
   const result = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_1000);
-  assert.ok(result);
-  assert.equal(result.status, "red");
-  for (const problem of result.problems) {
-    assert.equal(problem.state, "offline");
-    assert.equal(problem.hint, "unscheduled");
-  }
-});
-
-test("FFXIV still inside the window on Wednesday 09:59 UTC", () => {
-  const parsed = parseFfxiv({
-    current: ffxivPayload((d) => {
-      for (const key of Object.keys(d)) d[key] = 0;
-    }),
-  });
-  const result = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_0959);
   assert.ok(result);
   assert.equal(result.status, "orange");
   for (const problem of result.problems) {
-    assert.equal(problem.state, "maintenance");
-    assert.equal(problem.hint, "scheduled");
+    assert.equal(problem.state, "unknown");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(problem, "hint"),
+      false,
+      "an unknown reading is never excused, and never blamed on the clock",
+    );
   }
 });
 
-test("FFXIV a failed gate is hinted too, when it is offline", () => {
+test("FFXIV an unknown reading is never given a hint, at any hour", () => {
+  const parsed = parseFfxiv({
+    current: ffxivPayload((d) => {
+      d.Gilgamesh = 0;
+    }),
+  });
+  assert.ok(parsed);
+
+  // The old Tuesday window is gone, but the hour it used to open is still
+  // worth checking: whatever the clock says, an unknown reading stays an
+  // unknown reading.
+  const inside = applyMaintenance(parsed, ffxivProvider, FFXIV_TUE_1000);
+  assert.ok(inside);
+  assert.equal(inside.problems[0].state, "unknown");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(inside.problems[0], "hint"),
+    false,
+    "nothing may excuse or blame a row the feed could not read",
+  );
+});
+
+test("FFXIV a closed gate is not retagged by the maintenance model", () => {
   const parsed = parseFfxiv({
     current: ffxivPayload(),
-    gate: JSON.stringify({ status: 0 }),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGateClosed),
   });
   assert.ok(parsed);
   assert.equal(parsed.problems.length, 1);
+  assert.equal(parsed.problems[0].state, "unknown");
 
   const inside = applyMaintenance(parsed, ffxivProvider, FFXIV_TUE_1000);
   assert.ok(inside);
   assert.equal(inside.problems[0].key, "gate");
-  assert.equal(inside.problems[0].state, "maintenance");
-  assert.equal(inside.problems[0].hint, "scheduled");
+  assert.equal(inside.problems[0].state, "unknown");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(inside.problems[0], "hint"),
+    false,
+    "a closed gate publishes no reason, so the clock cannot supply one",
+  );
 
   const outside = applyMaintenance(parsed, ffxivProvider, FFXIV_WED_1000);
   assert.ok(outside);
-  assert.equal(outside.problems[0].state, "offline");
-  assert.equal(outside.problems[0].hint, "unscheduled");
+  assert.equal(outside.problems[0].state, "unknown");
 });
 
-test("FFXIV one world offline inside the window is orange, scheduled", () => {
+test("FFXIV one world under maintenance stays maintenance, whatever the clock", () => {
   const parsed = parseFfxiv({
     current: ffxivPayload((d) => {
       d.Gilgamesh = 3;
@@ -1578,7 +2122,42 @@ test("FFXIV one world offline inside the window is orange, scheduled", () => {
   const problem = result.problems.find((p) => p.key === "Gilgamesh");
   assert.ok(problem);
   assert.equal(problem.state, "maintenance");
-  assert.equal(problem.hint, "scheduled");
+});
+
+// The regression test for the group summary: applyMaintenance re-finalizes
+// the reading it is handed, and the re-finalization must keep everything the
+// model has no opinion about -- the per-group counts above all. A provider
+// that both groups its rows and publishes a routine is the case that matters,
+// and FFXIV's fixture is a real reading that carries groups, so a stand-in
+// provider with a window supplies the routine the FFXIV provider no longer
+// publishes (its feed says "maintenance" outright, so it does not need one).
+test("applyMaintenance keeps the group summary and the counts of the reading it retags", () => {
+  const parsed = parseFfxiv({
+    current: ffxivFixturePayload("ffxivCurrentMaintenance"),
+    gate: JSON.stringify(FIXTURE_DATA.ffxivGate),
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.problems.length, 1);
+  assert.equal(parsed.groups.length, 11);
+
+  const windowed = {
+    id: "windowed",
+    maintenance: { windows: [{ day: 2, startHour: 10, durationHours: 24 }] },
+    maxRows: MAX_ROWS,
+  };
+
+  const result = applyMaintenance(parsed, windowed, FFXIV_TUE_1000);
+  assert.ok(result);
+  // The counts survive the round trip.
+  assert.equal(result.onlineCount, parsed.onlineCount);
+  assert.equal(result.totalCount, parsed.totalCount);
+  assert.equal(result.problems.length, parsed.problems.length);
+  // And so does every group, with its own two numbers untouched.
+  assert.deepEqual(result.groups, parsed.groups);
+  const aether = result.groups.find((g) => g.key === "Aether");
+  assert.ok(aether, "Aether should still be listed");
+  assert.equal(aether.online, 7);
+  assert.equal(aether.total, 8);
 });
 
 // -- 13f. Providers that are left alone -------------------------------------
@@ -1653,14 +2232,11 @@ test("ESO publishes a Monday maintenance window", () => {
   assert.equal(window.durationHours, 24);
 });
 
-test("FFXIV publishes a Tuesday 10:00 UTC window of 24 hours", () => {
-  assert.ok(ffxivProvider.maintenance);
-  assert.equal(ffxivProvider.maintenance.messageHints, undefined);
-  assert.equal(ffxivProvider.maintenance.windows.length, 1);
-  const window = ffxivProvider.maintenance.windows[0];
-  assert.equal(window.day, 2, "Tuesday is day 2, counting Sunday as 0");
-  assert.equal(window.startHour, 10, "02:00 PST is 10:00 UTC");
-  assert.equal(window.durationHours, 24);
+test("FFXIV publishes no maintenance metadata, because its feed says so itself", () => {
+  // The Lodestone's codes are the evidence: 2 and 3 are maintenance, and
+  // there is no "offline" code for a window to excuse or blame. A routine
+  // the model could never act on is not published at all.
+  assert.equal(ffxivProvider.maintenance, undefined);
 });
 
 test("WoW publishes no maintenance metadata", () => {
@@ -1686,6 +2262,6 @@ test("the FFXIV parse is not affected by the clock", () => {
   const first = parseFfxiv({ current: payload });
   const second = parseFfxiv({ current: payload });
   assert.deepEqual(first, second);
-  assert.equal(first.status, "red");
+  assert.equal(first.status, "orange");
 });
 

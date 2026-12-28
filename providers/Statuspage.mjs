@@ -18,7 +18,7 @@
 //   online < issues < maintenance < unknown < offline
 // The worse of two states wins.
 
-import { MAX_ROWS, MAX_BODY_CHARS, plain, safeMessage, computeState, worseState, finalize } from "./Normalize.mjs";
+import { MAX_ROWS, MAX_BODY_CHARS, PROVIDER_API_VERSION, plain, safeMessage, computeState, worseState, finalize } from "./Normalize.mjs";
 
 // A component's own status string -> state.
 var COMPONENT_STATES = {
@@ -194,6 +194,11 @@ export function statuspageProvider(options) {
     shortName: String(opts.shortName || opts.name || ""),
     siteUrl: String(opts.siteUrl || base),
     icon: "",
+    // The provider API version this provider was written against. A
+    // Statuspage provider is built by this factory, so it always speaks the
+    // current version -- but the field is carried explicitly, because the
+    // registry reads it rather than assuming it.
+    apiVersion: PROVIDER_API_VERSION,
     requests: [
       { id: "status", url: base + "/api/v2/status.json" },
       { id: "components", url: base + "/api/v2/components.json" },

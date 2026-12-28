@@ -5,7 +5,10 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
-import "Theme.js" as Theme
+import "core/Theme.mjs" as Theme
+import "core/Settings.mjs" as Settings
+import "core/Verdict.mjs" as Verdict
+import "core/Version.mjs" as Version
 import "providers/Registry.mjs" as Registry
 
 // The popout panel for the Game Server Status plugin.
@@ -53,10 +56,15 @@ Panel {
   // rather than on a tab column because the version line reads root.version:
   // a property declared inside a column is not on the root, and reading it
   // there yields undefined.
+  //
+  // blockLoading, as in the service: a few hundred bytes of local JSON, read
+  // once, so the footer's version line is right the first time it is drawn
+  // rather than flashing "unknown" for a frame.
   FileView {
     id: manifestFile
     path: root.manifestPath
     watchChanges: false
+    blockLoading: true
     printErrors: false
   }
   readonly property string version: manifestFile.text()
@@ -92,38 +100,30 @@ Panel {
 
   // The watched game ids, as provider ids.
   //
-  // Duck-typed, never Array.isArray(). The list crosses a JS realm boundary
-  // on its way in from the shell, and isArray answers false for a real array.
-  // A string is explicitly malformed rather than duck-typed: it has a numeric
-  // length, so the duck-typed read would treat "eso" as the three characters
-  // "e", "s" and "o" and watch nothing at all.
+  // The rules live in core/Settings.mjs (normalizeWatchedGames) and are
+  // spelled out there:
+  //   - no setting at all (undefined/null) -> ["eso"], so an install that
+  //     predates the setting keeps watching the game it always watched.
+  //   - a list -> the known ids from it, in registry order.
+  //   - an explicitly empty list -> nothing is watched. That is a real
+  //     choice ("watch no games"), not a missing setting.
+  //   - anything else (a number, a string, an object without a length) ->
+  //     ["eso"], because a malformed setting must not silently disable the
+  //     plugin.
+  //
+  // The list is duck-typed, never Array.isArray(): it crosses a JS realm
+  // boundary on its way in from the shell, and isArray answers false for a
+  // real array. A string is explicitly malformed rather than duck-typed: it
+  // has a numeric length, so the duck-typed read would treat "eso" as the
+  // three characters "e", "s" and "o" and watch nothing at all.
   readonly property var watchedIds: {
     var raw = (service && service.settings && service.settings.watchedGames !== undefined)
       ? service.settings.watchedGames
       : (root.settings ? root.settings.watchedGames : undefined)
-    if (raw === undefined || raw === null) return ["eso"]
-    if (typeof raw === "string") return ["eso"]
-    if (typeof raw.length !== "number") return ["eso"]
-
-    var wanted = Object.create(null)
-    for (var i = 0; i < raw.length; i++) wanted[String(raw[i])] = true
-
-    // Registry order, not setting order: the order the user wrote is not a
-    // meaningful order, and the registry order is the one the panel shows.
-    var out = []
-    for (var p = 0; p < root.providers.length; p++) {
-      var id = root.providers[p].id
-      if (wanted[id] === true) out.push(id)
-    }
-    return out
+    return Settings.normalizeWatchedGames(raw, root.providers)
   }
 
-  readonly property var watchedSet: {
-    var set = Object.create(null)
-    var list = root.watchedIds
-    for (var i = 0; i < list.length; i++) set[list[i]] = true
-    return set
-  }
+  readonly property var watchedSet: Settings.watchedSet(root.watchedIds)
 
   function isWatched(id) {
     return root.watchedSet[String(id === undefined || id === null ? "" : id)] === true
@@ -137,12 +137,7 @@ Panel {
   function storedWatchedIds() {
     var raw = (service && service.settings) ? service.settings.watchedGames : undefined
     if (raw === undefined || raw === null) raw = root.settings ? root.settings.watchedGames : undefined
-    if (raw === undefined || raw === null) return ["eso"]
-    if (typeof raw === "string") return ["eso"]
-    if (typeof raw.length !== "number") return ["eso"]
-    var ids = []
-    for (var i = 0; i < raw.length; i++) ids.push(String(raw[i]))
-    return ids
+    return Settings.normalizeWatchedGames(raw, root.providers)
   }
 
   // Turn a game on or off.
@@ -233,16 +228,22 @@ Panel {
   // Settings helpers
   // -------------------------------------------------------------------------
 
+  // Read one setting as a number.
+  //
+  // The formulas live in core/Settings.mjs, so the panel and the service
+  // read a setting the same way: a missing value is the fallback, a present
+  // one is rounded, and a value that is not a finite number is the fallback
+  // rather than a silent zero.
   function intSetting(name, fallback) {
-    var raw = root.settings ? root.settings[name] : undefined
-    if (raw === undefined || raw === null) return fallback
-    var n = Number(raw)
-    return isFinite(n) ? Math.round(n) : fallback
+    return Settings.intSetting(root.settings, name, fallback)
   }
 
+  // Read one setting as a boolean.
+  //
+  // The fallback stands in for a missing value; a present value is coerced
+  // with truthiness, so 0, "" and false all read as false.
   function boolSetting(name, fallback) {
-    var raw = root.settings ? root.settings[name] : undefined
-    return (raw === undefined || raw === null) ? fallback : !!raw
+    return Settings.boolSetting(root.settings, name, fallback)
   }
 
   // Push into the service as well as persisting, so a new interval takes effect
@@ -395,6 +396,23 @@ Panel {
         groups[group].push(problem)
       }
 
+      // The provider's own per-group summary, if it publishes one.
+      //
+      // A provider that reports groups (FFXIV, with its data centres) also
+      // reports how many of each group's servers are up, so the heading can
+      // carry the count: "AETHER 7/8". A provider that does not publish
+      // groups has nothing to add, and its headings read exactly as before.
+      var resultGroups = state.result.groups
+      if (!resultGroups || typeof resultGroups.length !== "number") resultGroups = []
+
+      // A count in a heading is a claim that the numbers are current, so it
+      // is withheld whenever the reading cannot be trusted: while polling is
+      // paused, while the panel as a whole is stale, or while this provider's
+      // own last poll failed or aged out. The heading itself stays -- it
+      // names the rows under it, and that is not a freshness claim -- but it
+      // reads exactly as it did before the provider learned to count.
+      var countsLive = !root.paused && !root.stale && !state.failed && !state.overdue
+
       for (var g = 0; g < groupOrder.length; g++) {
         var groupName = groupOrder[g]
         var rows = groups[groupName]
@@ -410,9 +428,34 @@ Panel {
             || groupName === String(provider.id || ""))
 
         if (groupName !== "" && !duplicate) {
+          // The count for this group, when the provider published one and
+          // the reading is live.
+          //
+          // The group is matched on its key first and its label second: the
+          // key is the provider's own identifier for the group, and the label
+          // is what it chose to call it. Either may be absent, and a group
+          // the provider did not summarise gets no count at all rather than a
+          // made-up one.
+          var groupCount = ""
+          if (countsLive) {
+            for (var s = 0; s < resultGroups.length; s++) {
+              var summary = resultGroups[s]
+              if (!summary) continue
+              var summaryKey = String(summary.key === undefined ? "" : summary.key)
+              var summaryLabel = String(summary.label === undefined ? "" : summary.label)
+              if (summaryKey !== groupName && summaryLabel !== groupName) continue
+              var summaryOnline = Number(summary.online)
+              var summaryTotal = Number(summary.total)
+              if (!isFinite(summaryOnline) || !isFinite(summaryTotal)) break
+              groupCount = summaryOnline + "/" + summaryTotal
+              break
+            }
+          }
+
           out.push({
             kind: "group",
             label: groupName,
+            groupCount: groupCount,
             providerId: provider.id,
             siteUrl: String(provider.siteUrl || ""),
           })
@@ -447,6 +490,17 @@ Panel {
       var provider = root.providers[i]
       if (!provider) continue
       var state = root.states[provider.id]
+      var result = (state && state.result) ? state.result : null
+
+      // The provider's own per-group summary, if it published one.
+      //
+      // FFXIV reports its data centres, and each of them with a count of how
+      // many of its worlds are up. A provider that publishes no groups gets
+      // an empty list, and its game row is exactly what it was.
+      var groups = (result && result.groups && typeof result.groups.length === "number")
+        ? result.groups
+        : []
+
       out.push({
         id: String(provider.id),
         name: String(provider.name || provider.id),
@@ -455,6 +509,7 @@ Panel {
         siteUrl: String(provider.siteUrl || ""),
         watched: root.watchedSet[provider.id] === true,
         state: state ? state : null,
+        groups: groups,
       })
     }
     return out
@@ -513,15 +568,11 @@ Panel {
   // The hint is a guess about *why* a row is down, so it is worded as one.
   // An outage that happens to land outside the game's maintenance window is
   // not thereby proven unscheduled, and the "potentially" says so.
+  //
+  // The wording itself lives in core/Verdict.mjs (rowStateText), so the panel
+  // and the bar tooltip cannot drift apart.
   function textForState(state, hint) {
-    if (root.paused) return "paused"
-    if (root.stale) return "unknown"
-    if (hint === "scheduled") return "likely scheduled maintenance"
-    if (hint === "unscheduled") return "potentially unscheduled outage"
-    if (state === "offline") return "offline"
-    if (state === "issues") return "ongoing issues"
-    if (state === "maintenance") return "maintenance"
-    return "unknown"
+    return Verdict.rowStateText(state, hint, { paused: root.paused, stale: root.stale })
   }
 
   // The colour for a game's overall state.
@@ -544,37 +595,11 @@ Panel {
   }
 
   // The one-line state of a game.
+  //
+  // The wording lives in core/Verdict.mjs (gameStateText), so the panel and
+  // any other frontend say the same thing about the same reading.
   function gameStateText(game) {
-    if (!game) return ""
-    if (!game.watched) return "Not monitored"
-    if (root.paused) return "Polling paused"
-
-    var state = game.state
-    if (!state || !state.result) {
-      if (state && state.failed) return "Could not reach status feed"
-      return "Waiting for first update"
-    }
-    if (state.failed || state.overdue) return "Status unavailable"
-
-    var result = state.result
-    var total = Number(result.totalCount) || 0
-    var online = Number(result.onlineCount) || 0
-    var serverWord = total === 1 ? "server" : "servers"
-
-    if (result.status === "green") return "All " + total + " " + serverWord + " online"
-
-    // A fleet that is wholly down inside its maintenance window is being
-    // worked on, not broken. That is worth its own line: the count would
-    // otherwise say "0 of 85 servers online" and read like an outage.
-    //
-    // The condition is deliberately narrow -- every problem of the game must
-    // be a maintenance (or carry a scheduled hint). One stray offline row
-    // among the rest means something is wrong with that one, and the count
-    // says so.
-    if (root.allMaintenance(result)) return "Likely scheduled maintenance"
-
-    if (result.status === "red") return "All " + total + " " + serverWord + " offline"
-    return online + " of " + total + " " + serverWord + " online"
+    return Verdict.gameStateText(game, root.paused)
   }
 
   // Are all of a game's problems the game's own maintenance window?
@@ -582,80 +607,47 @@ Panel {
   // A problem that says "maintenance" or carries a scheduled hint counts;
   // anything else does not. A game with no problems at all does not count
   // either -- there is nothing being worked on.
+  //
+  // The rule lives in core/Verdict.mjs (allMaintenance).
   function allMaintenance(result) {
-    if (!result || typeof result !== "object") return false
-    var problems = result.problems
-    if (!problems || typeof problems.length !== "number" || problems.length === 0) return false
-
-    for (var i = 0; i < problems.length; i++) {
-      var problem = problems[i]
-      if (!problem || typeof problem !== "object") return false
-      var state = String(problem.state === undefined ? "" : problem.state)
-      var hint = String(problem.hint === undefined ? "" : problem.hint)
-      if (state === "maintenance") continue
-      if (hint === "scheduled") continue
-      return false
-    }
-    return true
+    return Verdict.allMaintenance(result)
   }
 
   // The panel never claims a freshness it does not have. A failed poll and a
   // paused poll both mean the counts below are last-known rather than current,
   // so both are said out loud instead of being shown as a live reading.
+  //
+  // The wording lives in core/Verdict.mjs (subtitle).
   function subtitle() {
-    if (root.watchedIds.length === 0) return "No games monitored"
-    if (root.paused) {
-      if (root.onlineCount < 0) return "Polling paused"
-      return "Polling paused - " + root.onlineCount + " of " + root.totalCount + " servers online"
-    }
-    if (root.onlineCount < 0) {
-      if (root.stale) return "Status unavailable"
-      return "Waiting for first update"
-    }
-    if (root.stale) return "Status unavailable - last known: "
-      + root.onlineCount + " of " + root.totalCount + " servers online"
-    return root.onlineCount + " of " + root.totalCount + " servers online"
+    return Verdict.subtitle({
+      watchedCount: root.watchedIds.length,
+      paused: root.paused,
+      onlineCount: root.onlineCount,
+      totalCount: root.totalCount,
+      stale: root.stale,
+    })
   }
 
-  // What the Servers tab says when there is no problem to show.
+  // What the Servers tab says when there is no problem to show, and the hint
+  // under it.
   //
   // Every branch refuses to claim more than it knows. A failed poll is never
   // reported as "all online", and a paused panel says so rather than showing
   // the last known reading as if it were current.
   //
   // "All monitored servers online" is only said when EVERY watched game has
-  // landed a reading. One green game next to another that has not reported
-  // yet is not "all online" -- the second game is simply unknown, and the
-  // panel does not know what it would have said.
-  function emptyServersText() {
-    if (root.watchedIds.length === 0) return "No games monitored"
-    if (root.paused) return "Polling paused"
-
-    // A watched game with no reading yet. The panel cannot say anything
-    // about it, so it cannot say everything is fine.
-    var states = root.states
-    for (var i = 0; i < root.watchedIds.length; i++) {
-      var state = states[root.watchedIds[i]]
-      if (!state || !state.hasReading || !state.result) {
-        // A stale panel with no reading has no last known reading to report
-        // either, so it says so rather than inventing one.
-        if (root.stale) return "Status unavailable"
-        return "Waiting for first update"
-      }
-    }
-
-    // Every watched game has a reading and none of them has a problem, so
-    // the last known reading was all online. When the panel is stale, that
-    // reading is last known rather than current, and says so.
-    if (root.stale) return "Status unavailable - last known reading was all online"
-    return "All monitored servers online"
-  }
-
-  // The hint under the "no games monitored" message.
-  function emptyServersHint() {
-    if (root.watchedIds.length === 0) return "Enable a game in the Games tab."
-    return ""
-  }
+  // landed a reading. One green game next to another that has not reported yet
+  // is not "all online" -- the second game is simply unknown, and the panel
+  // does not know what it would have said.
+  //
+  // The wording lives in core/Verdict.mjs (emptyServersView), which returns
+  // the message and its hint together.
+  readonly property var emptyServers: Verdict.emptyServersView({
+    watchedIds: root.watchedIds,
+    states: root.states,
+    paused: root.paused,
+    stale: root.stale,
+  })
 
   KeyboardPanel {
     id: panel
@@ -857,7 +849,13 @@ Panel {
                   // endpoint's choosing, once per poll. This is the line that
                   // actually holds.
                   textFormat: Text.PlainText
-                  text: modelData.label
+                  // The heading's own name, plus the group's online count
+                  // when the provider published one ("AETHER 7/8"). The
+                  // count is only ever the provider's own two numbers: a
+                  // heading without a count reads exactly as it did before.
+                  text: problemRow.modelData.groupCount
+                    ? modelData.label + " " + problemRow.modelData.groupCount
+                    : modelData.label
                   elide: Text.ElideRight
                   // The theme's accent, not the status colour: a heading is
                   // structure, not a verdict, and a green heading next to a
@@ -931,7 +929,7 @@ Panel {
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
-                text: root.emptyServersText()
+                text: root.emptyServers.text
                 color: contentForeground
                 font.family: Style.fontFamily
                 font.pixelSize: Style.font.body
@@ -940,9 +938,9 @@ Panel {
 
               Text {
                 width: parent.width
-                visible: root.emptyServersHint() !== ""
+                visible: root.emptyServers.hint !== ""
                 textFormat: Text.PlainText
-                text: root.emptyServersHint()
+                text: root.emptyServers.hint
                 color: root.dimmed
                 font.family: Style.fontFamily
                 font.pixelSize: Style.font.caption
@@ -958,87 +956,180 @@ Panel {
             spacing: Style.space(4)
             visible: root.activeTab === "games"
 
-            // One row per game in the registry. The whole row toggles the
-            // game on or off, and the trailing switch only reports the
-            // value: one input, one place that flips a game.
+            // One block per game in the registry.
+            //
+            // The block is the clickable row plus, underneath it, the
+            // provider's own per-group summary (FFXIV's data centres). The
+            // summary rows live *outside* the row's rectangle on purpose: a
+            // tap on one of them must not toggle the game, and a summary that
+            // switched a game off by accident would be a very unpleasant
+            // surprise.
             Repeater {
               model: root.gameRows
 
-              delegate: Rectangle {
-                id: gameRow
+              delegate: Item {
+                id: gameBlock
                 required property var modelData
                 required property int index
 
                 width: gamesTab.width
-                // Two lines of text, so the row is taller than a problem
-                // row.
-                height: Style.space(44)
-                radius: Style.cornerRadius
-                color: gameHover.hovered
-                  ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
-                  : "transparent"
+                height: gameRow.height + (gameBlock.hasGroups ? Style.space(2) + groupColumn.height : 0)
 
-                HoverHandler {
-                  id: gameHover
-                }
-
-                TapHandler {
-                  onTapped: root.toggleWatched(gameRow.modelData.id)
-                }
+                // The per-group summary, or nothing at all.
+                //
+                // Only a watched game with a reading that carries groups gets
+                // one. Everything else -- a game that is not watched, a game
+                // with no reading yet, a provider that publishes no groups --
+                // is exactly what it was.
+                //
+                // A reading whose freshness the panel has withdrawn shows no
+                // counts either: while polling is paused, while the panel as a
+                // whole is stale, or while this provider's own last poll
+                // failed or aged out, the summary would be last-known numbers
+                // presented as current ones. The rows are hidden entirely
+                // rather than dimmed, because a dimmed count is still a count.
+                readonly property bool hasGroups: gameBlock.modelData.watched
+                  && gameBlock.modelData.groups.length > 0
+                  && !root.paused
+                  && !root.stale
+                  && !(gameBlock.modelData.state
+                    && (gameBlock.modelData.state.failed
+                      || gameBlock.modelData.state.overdue))
 
                 Rectangle {
-                  id: gameDot
-                  width: Style.space(8)
-                  height: Style.space(8)
-                  radius: width / 2
-                  anchors.left: parent.left
-                  anchors.leftMargin: Style.space(2)
-                  anchors.verticalCenter: parent.verticalCenter
-                  color: root.colorForGame(gameRow.modelData)
+                  id: gameRow
+
+                  width: gameBlock.width
+                  // Two lines of text, so the row is taller than a problem
+                  // row.
+                  height: Style.space(44)
+                  radius: Style.cornerRadius
+                  color: gameHover.hovered
+                    ? Style.hoverFillFor(contentForeground, Commons.Color.accent)
+                    : "transparent"
+
+                  HoverHandler {
+                    id: gameHover
+                  }
+
+                  TapHandler {
+                    onTapped: root.toggleWatched(gameBlock.modelData.id)
+                  }
+
+                  Rectangle {
+                    id: gameDot
+                    width: Style.space(8)
+                    height: Style.space(8)
+                    radius: width / 2
+                    anchors.left: parent.left
+                    anchors.leftMargin: Style.space(2)
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.colorForGame(gameBlock.modelData)
+                  }
+
+                  Column {
+                    anchors.left: gameDot.right
+                    anchors.leftMargin: Style.space(10)
+                    anchors.right: gameSwitch.left
+                    anchors.rightMargin: Style.space(10)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(2)
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: gameBlock.modelData.name
+                      elide: Text.ElideRight
+                      color: gameBlock.modelData.watched ? contentForeground : root.dimmed
+                      font.family: Style.fontFamily
+                      font.pixelSize: Style.font.body
+                      font.weight: Font.DemiBold
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: root.gameStateText(gameBlock.modelData)
+                      elide: Text.ElideRight
+                      color: gameBlock.modelData.watched
+                        ? root.colorForGame(gameBlock.modelData)
+                        : root.dimmed
+                      font.family: Style.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+
+                  ToggleSwitch {
+                    id: gameSwitch
+                    anchors.right: parent.right
+                    anchors.rightMargin: Style.space(2)
+                    anchors.verticalCenter: parent.verticalCenter
+                    checked: gameBlock.modelData.watched
+                    // The row handles the click; the switch only reports the
+                    // value.
+                    interactive: false
+                    foreground: contentForeground
+                  }
                 }
 
+                // The summary rows: one per group, the group's name on the
+                // left and its online count on the right.
+                //
+                // They are quiet by default and amber when a group is not
+                // whole, so a reader can see at a glance which data centre is
+                // the one with a world down.
                 Column {
-                  anchors.left: gameDot.right
-                  anchors.leftMargin: Style.space(10)
-                  anchors.right: gameSwitch.left
-                  anchors.rightMargin: Style.space(10)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(2)
+                  id: groupColumn
+                  visible: gameBlock.hasGroups
+                  x: Style.space(12)
+                  y: gameRow.height + Style.space(2)
+                  width: parent.width - Style.space(12)
+                  spacing: Style.space(1)
 
-                  Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: gameRow.modelData.name
-                    elide: Text.ElideRight
-                    color: gameRow.modelData.watched ? contentForeground : root.dimmed
-                    font.family: Style.fontFamily
-                    font.pixelSize: Style.font.body
-                    font.weight: Font.DemiBold
+                  Repeater {
+                    model: gameBlock.modelData.groups
+
+                    delegate: Item {
+                      id: groupRow
+                      required property var modelData
+                      required property int index
+
+                      width: groupColumn.width
+                      height: Style.space(14)
+
+                      // The group's own name, taken from the payload. Plain
+                      // text, like every other name the plugin draws.
+                      Text {
+                        anchors.left: parent.left
+                        anchors.right: groupCount.left
+                        anchors.rightMargin: Style.space(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: groupRow.modelData.label
+                        elide: Text.ElideRight
+                        color: root.dimmed
+                        font.family: Style.fontFamily
+                        font.pixelSize: Style.font.caption
+                      }
+
+                      // How many of the group's servers are up, out of how
+                      // many there are. Amber when the group is not whole:
+                      // the count is the only thing on the row that is a
+                      // verdict, so it is the only thing that is coloured.
+                      Text {
+                        id: groupCount
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: groupRow.modelData.online + "/" + groupRow.modelData.total
+                        color: (Number(groupRow.modelData.online) < Number(groupRow.modelData.total))
+                          ? root.orangeColor
+                          : root.dimmed
+                        font.family: Style.fontFamily
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
                   }
-
-                  Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: root.gameStateText(gameRow.modelData)
-                    elide: Text.ElideRight
-                    color: gameRow.modelData.watched
-                      ? root.colorForGame(gameRow.modelData)
-                      : root.dimmed
-                    font.family: Style.fontFamily
-                    font.pixelSize: Style.font.caption
-                  }
-                }
-
-                ToggleSwitch {
-                  id: gameSwitch
-                  anchors.right: parent.right
-                  anchors.rightMargin: Style.space(2)
-                  anchors.verticalCenter: parent.verticalCenter
-                  checked: gameRow.modelData.watched
-                  // The row handles the click; the switch only reports the
-                  // value.
-                  interactive: false
-                  foreground: contentForeground
                 }
               }
             }
@@ -1296,21 +1387,136 @@ Panel {
                 font.pixelSize: Style.font.body
               }
             }
+
+            // The daily version check.
+            //
+            // It is a convenience, not a status: it asks GitHub once a day
+            // whether a newer release exists and, if so, says so quietly in
+            // the footer. Turning it off costs the plugin nothing but the
+            // hint.
+            Item {
+              width: parent.width
+              height: Style.spacing.controlHeight
+
+              ToggleSwitch {
+                id: updateSwitch
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.boolSetting("checkForUpdates", true)
+                foreground: contentForeground
+                onToggled: root.setSetting("checkForUpdates", !root.boolSetting("checkForUpdates", true))
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: updateSwitch.left
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Check for updates"
+                elide: Text.ElideRight
+                color: contentForeground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
           }
         }
       }
 
       // The version footer, below the scrollable tab content and outside it,
       // so it stays visible on every tab.
-      Text {
+      //
+      // Three things, on two lines: the installed version and a link to the
+      // repository share the first line, and -- only when the service knows
+      // of a newer release -- the quiet hint takes a line of its own beneath
+      // them. One row of all three overflows at the panel's minimum width;
+      // two lines never do, and the hint elides rather than clipping when a
+      // tag is long.
+      //
+      // The hint says nothing about the status of the fleet. A newer version
+      // is not an outage and is not an outage hint, so it is a different
+      // colour from the status text and it never touches the glyph or the
+      // panel's subtitle.
+      Column {
+        id: footer
         width: parent.width
-        padding: Style.space(10)
-        text: "Version: " + root.version
-        textFormat: Text.PlainText
-        color: contentForeground
-        font.family: Style.fontFamily
-        font.pixelSize: Style.font.caption
-        opacity: 0.5
+        leftPadding: Style.space(10)
+        rightPadding: Style.space(10)
+        topPadding: Style.space(10)
+        bottomPadding: Style.space(10)
+        spacing: Style.space(4)
+
+        Row {
+          width: footer.width - footer.leftPadding - footer.rightPadding
+          spacing: Style.space(12)
+
+          Text {
+            text: "Version: " + root.version
+            textFormat: Text.PlainText
+            color: contentForeground
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.caption
+            opacity: 0.5
+          }
+
+          // The repository, as a link.
+          //
+          // The URL is a constant from core/Version.mjs, so it is a fixed
+          // https address and not something a payload can steer.
+          Text {
+            id: repoLink
+            text: "Open repository"
+            textFormat: Text.PlainText
+            color: contentForeground
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.caption
+            opacity: repoMouse.containsMouse ? 0.9 : 0.5
+
+            MouseArea {
+              id: repoMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: Quickshell.execDetached(["omarchy-launch-browser", Version.REPOSITORY_URL])
+            }
+          }
+        }
+
+        // The update hint.
+        //
+        // Shown only when the service has seen a release that is newer than
+        // the installed one *and* the user has not switched the check off:
+        // a check that is not being made has no business keeping a hint on
+        // screen. The tag is the repository's own spelling of the release,
+        // with or without a leading "v", and the link is built from it as it
+        // is, so both the label and the page it opens are real.
+        Text {
+          id: updateHint
+          width: footer.width - footer.leftPadding - footer.rightPadding
+          visible: root.boolSetting("checkForUpdates", true)
+            && root.service && root.service.updateAvailable === true
+          text: "Update available: " + (root.service ? root.service.latestTag : "")
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          color: Commons.Color.accent
+          font.family: Style.fontFamily
+          font.pixelSize: Style.font.caption
+          opacity: updateHover.hovered ? 0.9 : 0.7
+
+          HoverHandler {
+            id: updateHover
+            enabled: updateHint.visible
+          }
+
+          TapHandler {
+            enabled: updateHint.visible
+            onTapped: {
+              if (!root.service) return
+              Quickshell.execDetached(["omarchy-launch-browser",
+                Version.releaseUrl(root.service.latestTag)])
+            }
+          }
+        }
       }
     }
   }

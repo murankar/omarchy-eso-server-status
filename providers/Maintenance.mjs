@@ -195,8 +195,11 @@ export function applyMaintenance(result, provider, nowSeconds) {
   // is wholly down inside its window reads amber (maintenance, not an
   // incident) and the same fleet outside the window reads red.
   //
-  // The counts, the message and the row cap are carried over unchanged: this
-  // step changes what a down row *means*, never how many servers there are.
+  // The counts, the message, the group summary and the row cap are carried
+  // over unchanged: this step changes what a down row *means*, never how
+  // many servers there are, and never which heading a row sits under. A
+  // result that reported per-group counts before the model ran still reports
+  // exactly the same ones after it.
   var maxRows = provider.maxRows === undefined || provider.maxRows === null
     ? MAX_ROWS
     : provider.maxRows;
@@ -205,6 +208,7 @@ export function applyMaintenance(result, provider, nowSeconds) {
     onlineCount: result.onlineCount,
     totalCount: result.totalCount,
     problems: transformed,
+    groups: result.groups,
     message: result.message,
     maxRows: maxRows,
   });

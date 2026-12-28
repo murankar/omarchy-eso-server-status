@@ -7,6 +7,95 @@ for users of that version; the commit history has the implementation detail.
 
 ---
 
+## v2.1.0 — 2026-12-28
+
+A correctness release for the FFXIV readings, a per-data-centre summary, an
+optional update check, and a split of the plugin's logic into a
+platform-neutral core. The plugin id, the repository URL and the install path
+are unchanged, so `omarchy plugin update` works exactly as before.
+
+### FFXIV status codes are now read correctly
+
+- **The Lodestone's own status codes are honoured.** Code `1` is Online, `2`
+  is Partial Maintenance and `3` is Maintenance. Both maintenance codes read
+  as maintenance — a world being worked on is not an outage.
+- **Any other code reads as unknown.** It is never silently online, and it is
+  never blindly offline either: an unreadable code is not evidence of an
+  outage, so it shows up as a problem the reader can see.
+- **A closed login gate is a `Login service` row of its own**, reading
+  unknown. The gate publishes no reason for being closed, so it does not get
+  dressed up as one.
+- **The old Tuesday maintenance-window guess for FFXIV is gone.** The feed
+  says outright when a world is under maintenance, so a clock-based window
+  had nothing left to retag — and 2.0's guess could mislabel a real outage
+  as scheduled. What the feed says is now what is shown.
+- New fixtures and tests cover the maintenance codes, the unknown codes, the
+  closed gate and the all-online case.
+
+### Per-data-centre summaries for FFXIV
+
+- The **Games** tab lists each FFXIV data centre under the game with its
+  own `online/total` — `Aether 8/8`, `Primal 7/8`. The lines are quiet by
+  default and amber where a data centre is not whole, so the one with a
+  world down is easy to pick out.
+- The **Servers** tab headings carry the same count (`AETHER 7/8`), so the
+  two views cannot disagree.
+- **The counts are a live claim**, so they are hidden while polling is
+  paused, while the reading is stale or failed, or while the provider is
+  unavailable. A dimmed count would still be a count.
+- **The counts survive maintenance labelling.** Retagging a reading as
+  maintenance no longer drops the per-data-centre summary.
+
+### Version footer and the update check
+
+- The footer now carries an **Open repository** link beside the version, and
+  an optional **update hint**.
+- The update check is **on by default** and can be switched off with the new
+  `checkForUpdates` setting. While it is off, no request is made and the hint
+  is hidden.
+- It asks GitHub for the latest release **once every 24 hours per shell
+  session**. The clock is kept in memory, so restarting the shell checks
+  again, and a failed check waits another day rather than retrying on every
+  tick.
+- The request goes through the **same single `Process`** as every provider
+  poll, one at a time, with the same bounds, and it waits for the first poll
+  to have happened so it never delays a status reading.
+- **It is silent on failure.** A timeout, a rate-limit page or a body that
+  is not JSON produces no error and no notification, and the last known hint
+  stays — a vanished hint would read as "no update", which a failed check is
+  not in a position to say.
+- **It never affects the status.** The hint has its own colour, it never
+  touches the bar glyph and it never changes the panel's subtitle.
+
+### A platform-neutral core
+
+- The plugin's logic now lives in **`core/`**: `Settings`, `Polling`,
+  `Verdict`, `Version`, and `Theme` (moved from `Theme.js`). These are plain
+  ES modules with no QML, no Quickshell and no Node dependencies, so the same
+  code answers for this frontend and for a future one.
+- The QML files call into that layer instead of carrying their own copies of
+  the formulas, so the panel, the bar tooltip and the notifications cannot
+  drift apart.
+- **Providers now declare an API version** (`apiVersion: 2`). A provider
+  built against a different contract is skipped rather than handed to a UI
+  that expects a different shape.
+- An **architecture guard test** keeps `core/` and `providers/` free of
+  shell and Node APIs, so the split cannot rot.
+- Providers may publish a **per-group summary** (`groups`), which is what the
+  FFXIV data-centre counts are built from.
+
+### Fixes
+
+- Maintenance retagging no longer drops the per-FFXIV summary.
+- The **watchdog's late-signal handling** is hardened: a signal from a
+  process that was already killed is dropped instead of being read as the
+  next request's answer, and a process that never reports its exit no longer
+  wedges the queue.
+- The test suite is now **267 tests** across the providers, the core and the
+  architecture guard, plus the new Theme tests.
+
+---
+
 ## v2.0.0 — 2026-12-25
 
 A multi-game rewrite. The plugin id, the repository URL and the install path

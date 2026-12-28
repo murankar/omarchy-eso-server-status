@@ -32,11 +32,37 @@ A provider is a plain object with these fields:
 | `shortName` | string | The short form, used in notifications and the tooltip (`ESO`) |
 | `siteUrl` | string | The status page, opened by a click on a problem row. Must be `https://` |
 | `icon` | string | A glyph for the game row. Currently `""` for every provider |
+| `apiVersion` | number | The provider API version this provider was written against. Must be `PROVIDER_API_VERSION` (2) |
 | `requests` | array | The requests to make, in order. See below |
 | `maxRows` | number | The largest fleet this provider accepts (256) |
 | `maxBodyChars` | number | The largest body this provider accepts (65536) |
 | `maintenance` | object | Optional. When the fleet is usually down. See below |
 | `parse` | function | `(payloads) => result \| null`. Pure. See below |
+
+### The API version
+
+`apiVersion` says which version of the provider contract the provider was
+written against. The registry only admits the providers whose version is the
+current one, so a provider built for an older contract — or a newer one — is
+skipped rather than handed to a UI that expects a different shape.
+
+```js
+import { PROVIDER_API_VERSION } from "./Normalize.mjs";
+
+export var myProvider = {
+  // ...
+  apiVersion: PROVIDER_API_VERSION,
+};
+```
+
+The value is the number `2`, not the string `"2"`. The registry compares it
+with `===`, so a provider cannot pass itself off as the current version by
+spelling it differently.
+
+A provider that is not admitted is simply not in `providers`: it is not
+polled, it has no tab, and `byId()` answers `null` for it. The raw list is
+still exported as `allProviders`, so the tests can look at what was offered
+and why it was not admitted.
 
 ### Requests
 
@@ -74,9 +100,14 @@ maintenance: {
 `day` is the UTC weekday, counting Sunday as `0` — so Monday is `1` and
 Tuesday is `2`. `startHour` is the UTC hour the window opens, and
 `durationHours` how long it runs. The window may cross midnight or the end of
-the week; the arithmetic is done on elapsed time within the week, so a window
-that runs from Tuesday 10:00 UTC for 24 hours is still open on Wednesday at
+the week; the arithmetic is done on elapsed time within the week, so a
+24-hour window that opens Tuesday 10:00 UTC is still open on Wednesday at
 09:59 UTC and closed at 10:00.
+
+ESO is the provider that publishes one: its weekly maintenance covers the
+whole of Monday UTC. FFXIV publishes none — its feed says "maintenance" in
+its own status codes, and it has no code that means a world is plainly
+offline, so a window would have nothing to retag and is not published at all.
 
 `messageHints` is only `true` where the message field really is about
 maintenance — ESO's site posts its notice there. The FFXIV feed publishes no
@@ -101,6 +132,9 @@ finalize({
   problems: [
     { key: "Gilgamesh", label: "Gilgamesh", group: "Aether", state: "offline" },
   ],
+  groups: [
+    { key: "Aether", label: "Aether", online: 7, total: 8 },
+  ],
   message: "",
   maxRows: MAX_ROWS,
 });
@@ -115,7 +149,37 @@ The result is:
 | `onlineCount` | How many servers are online |
 | `totalCount` | How many servers there are |
 | `problems` | The rows that are not online: `[{ key, label, group, state, hint? }]` |
+| `groups` | The optional per-group summary: `[{ key, label, online, total }]`. Always a list, empty when there is nothing to report |
 | `message` | A short, plain-text status message, if the source publishes one |
+
+### The groups
+
+A group is a heading with a count under it: "Aether — 7 of 8 up". It is
+optional, and only a provider that knows a natural grouping reports one.
+FFXIV is the one that does: its worlds are grouped by data centre, and the
+data centre map is static (see below).
+
+The shape of a group is small on purpose:
+
+| Field | Meaning |
+|---|---|
+| `key` | The plain-text key of the group. Used as an identifier, never rewritten |
+| `label` | The plain-text heading shown to the reader |
+| `online` | How many of the group's servers are online |
+| `total` | How many servers the group has |
+
+The counts are whole numbers, and `online` is never more than `total`.
+`finalize()` drops a group that breaks any of that — a negative count, a
+count that is not a whole number, a count that is not a number at all, or
+more online than in total — rather than repairing it. A group whose numbers
+do not add up is a claim that cannot be trusted, and the honest thing to do
+with it is leave it out. The list is capped at `MAX_GROUPS` (64) for the same
+reason the row list is capped.
+
+The groups are a summary of the same servers the problems come from: the
+counts across all the groups must add up to `onlineCount` and `totalCount`.
+A row that is not one of the provider's own servers — FFXIV's login gate, for
+instance — is not counted in any group.
 
 ### The states
 
@@ -130,6 +194,50 @@ The result is:
 A row that is `online` is not a problem and is dropped from `problems`. A row
 that is `unknown` **is** a problem: an unreadable row is worth showing, and it
 must never be hidden behind a softer label.
+
+### A numeric status code
+
+Some feeds publish a number per server rather than a name for its state. The
+mapping from that number to a state has to be *verified* against the source,
+not guessed: a code that means "maintenance" read as an outage turns the panel
+red during a routine window, and a code that means nothing read as "online"
+hides a real problem.
+
+The rule that follows from that: a code that is not known is `unknown`. Never
+`online`, and never a plain `offline` either — an unreadable code is not
+evidence of an outage.
+
+FFXIV is the case in point. The Lodestone's own world status page renders
+each world with the class `world-ic__<code>` and lists in its legend what
+each class means, so the codes are read straight off the source:
+
+| Code | Lodestone says | Read as |
+|---|---|---|
+| `1` | Online | `online` |
+| `2` | Partial Maintenance | `maintenance` |
+| `3` | Maintenance | `maintenance` |
+| anything else | — | `unknown` |
+
+Two of the three codes are maintenance. "Partial Maintenance" means some of a
+world's services are down, which is a world being worked on and not an
+outage, so it reads the same as a full maintenance.
+
+The login gate is a separate service with its own document, and it publishes
+only one bit of information: status `1` means the gate is open, any other
+value means it is closed. Nothing says *why* it is closed, so a closed gate
+reads as `unknown` rather than as an outage.
+
+### A static map
+
+Some feeds publish only names — FFXIV reports world names and nothing else.
+To group them under a heading, the provider keeps a static map of its own:
+the 85 Lodestone worlds and the data centre each one belongs to. The map is
+the only way to know the grouping, since the endpoint does not say.
+
+The map is also what the group counts are built from. A data centre appears
+in the summary when the payload holds at least one of its worlds — including
+when every one of them is up, because a heading that only shows up when
+something is wrong is a heading the reader cannot trust to be there.
 
 ### The hints
 
@@ -172,6 +280,7 @@ The bounds it applies:
 
 - `MAX_ROWS` (256) is the largest fleet and the largest problem list.
 - `MAX_BODY_CHARS` (65536) is the largest body, checked **before** `JSON.parse`.
+- `MAX_GROUPS` (64) is the largest group list.
 - Displayed names are reduced to a name-shaped alphabet (`A-Za-z0-9`, space,
   underscore, period, hyphen), so markup cannot reach a label.
 - Messages are stripped of control characters, collapsed to single spaces and
@@ -184,7 +293,7 @@ The bounds it applies:
 `providers/My.mjs`:
 
 ```js
-import { MAX_ROWS, MAX_BODY_CHARS, plain, safeMessage, finalize } from "./Normalize.mjs";
+import { MAX_ROWS, MAX_BODY_CHARS, PROVIDER_API_VERSION, plain, safeMessage, finalize } from "./Normalize.mjs";
 
 export function parseMy(payloads) {
   var raw = payloads || {};
@@ -236,6 +345,7 @@ export var myProvider = {
   shortName: "MY",
   siteUrl: "https://example.invalid/",
   icon: "",
+  apiVersion: PROVIDER_API_VERSION,
   requests: [{ id: "status", url: "https://example.invalid/status.json" }],
   maxRows: MAX_ROWS,
   maxBodyChars: MAX_BODY_CHARS,
@@ -269,11 +379,16 @@ export var myProvider = statuspageProvider({
 ```js
 import { myProvider } from "./My.mjs";
 
-export var providers = [esoProvider, ffxivProvider, wowProvider, myProvider];
+export var allProviders = [esoProvider, ffxivProvider, wowProvider, myProvider];
 ```
 
 The registry order is the order the panel shows, and the order the providers
 are polled in. Add the import and the entry.
+
+The list of providers the panel may use is derived from that list: a provider
+is admitted when it carries the current `apiVersion` and has a usable id and
+parser. A provider that is not admitted is skipped, not crashed on — so a
+provider that is half-written cannot take the panel down.
 
 ### 3. Add a fixture
 
@@ -341,10 +456,13 @@ These are the rules the existing providers hold to. They are not stylistic.
 
 ## Reference
 
-- `providers/Normalize.mjs` — `finalize()`, `plain()`, `safeMessage()`,
-  `computeState()`, `worseState()`, `MAX_ROWS`, `MAX_BODY_CHARS`
+- `providers/Normalize.mjs` — `finalize()`, `finalizeGroups()`, `plain()`,
+  `safeMessage()`, `computeState()`, `worseState()`, `MAX_ROWS`,
+  `MAX_BODY_CHARS`, `MAX_GROUPS`, `PROVIDER_API_VERSION`
 - `providers/Maintenance.mjs` — `applyMaintenance()`,
   `inMaintenanceWindow()`, `messageSuggestsMaintenance()`
 - `providers/Statuspage.mjs` — `statuspageProvider()`, `parseStatuspage()`
-- `providers/Registry.mjs` — the provider list and `byId()`
+- `providers/Ffxiv.mjs` — `parseFfxiv()`, `WORLD_DC`, `DC_ORDER`
+- `providers/Registry.mjs` — the provider list (`allProviders`, an array,
+  not a call), `isCompatible()` and `byId()`
 - `Service.qml` — the fetcher, the scheduler and the notifier

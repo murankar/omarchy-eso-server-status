@@ -1,6 +1,10 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import "core/Settings.mjs" as Settings
+import "core/Polling.mjs" as Polling
+import "core/Verdict.mjs" as Verdict
+import "core/Version.mjs" as Version
 import "providers/Registry.mjs" as Registry
 import "providers/Eso.mjs" as EsoModule
 import "providers/Maintenance.mjs" as Maintenance
@@ -41,6 +45,11 @@ import "providers/Maintenance.mjs" as Maintenance
 // rather than individual servers, so `mutedServers` is deliberately ignored
 // here. The settings object is still read for the per-game watch list and for
 // the intervals.
+//
+// The formulas themselves live in the platform-neutral core layer
+// (core/Settings.mjs, core/Polling.mjs, core/Verdict.mjs), so the same code
+// answers for this frontend and for a future KDE Plasma one. What is left
+// here is the part that needs a clock, a network and a process.
 Item {
   id: root
 
@@ -94,18 +103,7 @@ Item {
 
   // A fresh state object for a provider that has never been polled.
   function blankState(id) {
-    return {
-      id: String(id),
-      result: null,
-      failed: false,
-      overdue: false,
-      hasReading: false,
-      failures: 0,
-      lastGoodAt: 0,
-      lastPollAt: 0,
-      beforeStatus: "",
-      everReported: false,
-    }
+    return Polling.blankState(id)
   }
 
   // Every registry provider, initialized. Called once the component exists,
@@ -193,21 +191,20 @@ Item {
   // Settings
   // -------------------------------------------------------------------------
 
+  // Read one setting.
+  //
+  // The formula lives in core/Settings.mjs, so the same read answers here and
+  // in a future Plasma frontend. The fallback stands in for a missing value
+  // only: undefined and null are missing, and everything else -- including 0,
+  // "" and false -- is a value the user chose.
   function setting(name, fallback) {
-    var value = settings ? settings[name] : undefined
-    return (value === undefined || value === null) ? fallback : value
+    return Settings.setting(root.settings, name, fallback)
   }
 
   // The games the user watches, as a list of provider ids.
   //
-  // Duck-typed, never Array.isArray(). The list is built in the shell's JS
-  // realm, and a cross-realm array answers isArray() === false while still
-  // being a perfectly good array with a length and an index -- which would
-  // silently watch nothing at all, with no error anywhere. Copying the ids
-  // out also normalises them to strings, which is what comparing them against
-  // the registry needs.
-  //
-  // The rules:
+  // The rules live in core/Settings.mjs (normalizeWatchedGames) and are
+  // spelled out there:
   //   - no setting at all (undefined/null) -> ["eso"], so an install that
   //     predates the setting keeps watching the game it always watched.
   //   - a list -> the known ids from it, deduped, in registry order. An
@@ -219,36 +216,23 @@ Item {
   //     ["eso"], because a malformed setting must not silently disable the
   //     plugin.
   //
-  // A string is explicitly malformed rather than duck-typed: it has a
-  // numeric length, so the duck-typed read would treat "eso" as the three
-  // characters "e", "s" and "o", match no provider id, and watch nothing at
-  // all. That is the exact silent failure the fallback exists to prevent.
+  // The list is duck-typed, never Array.isArray(): it is built in the shell's
+  // JS realm, and a cross-realm array answers isArray() === false while still
+  // being a perfectly good array with a length and an index -- which would
+  // silently watch nothing at all, with no error anywhere. A string is
+  // explicitly malformed rather than duck-typed: it has a numeric length, so
+  // the duck-typed read would treat "eso" as the three characters "e", "s"
+  // and "o", match no provider id, and watch nothing at all.
   function watchedGames() {
-    var raw = settings ? settings.watchedGames : undefined
-    if (raw === undefined || raw === null) return ["eso"]
-    if (typeof raw === "string") return ["eso"]
-    if (typeof raw.length !== "number") return ["eso"]
-
-    var wanted = {}
-    for (var i = 0; i < raw.length; i++) wanted[String(raw[i])] = true
-
-    // Registry order, not setting order: the order the user wrote is not a
-    // meaningful order, and the registry order is the one the panel shows.
-    var out = []
-    for (var p = 0; p < root.providers.length; p++) {
-      var id = root.providers[p].id
-      if (wanted[id] === true) out.push(id)
-    }
-    return out
+    return Settings.normalizeWatchedGames(
+      root.settings ? root.settings.watchedGames : undefined,
+      root.providers)
   }
 
   // The watched ids as a lookup, so the hot paths do not scan the list per
   // provider per tick.
   function watchedSet() {
-    var list = root.watchedGames()
-    var set = Object.create(null)
-    for (var i = 0; i < list.length; i++) set[list[i]] = true
-    return set
+    return Settings.watchedSet(root.watchedGames())
   }
 
   function isWatched(id) {
@@ -256,21 +240,21 @@ Item {
   }
 
   function healthySeconds() {
-    return Math.max(120, Number(setting("healthyInterval", 300)) || 300)
+    return Settings.healthySeconds(root.settings)
   }
 
   function alertSeconds() {
-    return Math.max(30, Number(setting("alertInterval", 60)) || 60)
+    return Settings.alertSeconds(root.settings)
   }
 
   // Whether an outage should be announced. New in 2.0: the 1.4.x service only
   // ever announced recoveries.
   function notifyOutageEnabled() {
-    return !!setting("notifyOutage", true)
+    return Settings.boolSetting(root.settings, "notifyOutage", true)
   }
 
   function notifyRecoveryEnabled() {
-    return !!setting("notifyRecovery", true)
+    return Settings.boolSetting(root.settings, "notifyRecovery", true)
   }
 
   // -------------------------------------------------------------------------
@@ -279,27 +263,19 @@ Item {
 
   // The poll interval for a provider, in seconds.
   //
-  // Three cases, in order:
+  // Three cases, in order (core/Settings.mjs, intervalFor):
   //   * it has failed -> exponential backoff, capped at ten minutes.
   //   * its last reading was red or orange -> the incident cadence, because
   //     that is the only window where the user is waiting on recovery.
   //   * otherwise -> the healthy cadence.
   function intervalFor(id) {
-    var state = root.stateFor(id)
-    if (!state) return root.healthySeconds()
-    if (state.failures > 0) {
-      var backoff = 60 * Math.pow(2, Math.min(state.failures - 1, 10))
-      return Math.min(backoff, 600)
-    }
-    if (state.result && (state.result.status === "red" || state.result.status === "orange"))
-      return root.alertSeconds()
-    return root.healthySeconds()
+    return Settings.intervalFor(root.settings, root.stateFor(id))
   }
 
   // --max-time gives curl 10s to give up on its own. A request that is still
   // outstanding 5s after that is not going to report: something failed to line
   // up, and the honest reading is a failed request.
-  readonly property double pollTimeoutSeconds: 15
+  readonly property double pollTimeoutSeconds: Polling.pollTimeoutSeconds()
 
   // The provider currently being polled, and the request inside it.
   property string activeProviderId: ""
@@ -327,6 +303,22 @@ Item {
   // is idle cannot belong to a request in flight, and is dropped.
   property bool processBusy: false
 
+  // True while a process the watchdog killed still owes its exit signal.
+  //
+  // The kill settles the *request* at once, but the process itself keeps
+  // reporting for a moment: an exit, maybe a partial stream. Those late
+  // signals belong to a request that is already settled, and they must not
+  // be read as the next request's answer -- so the flag makes the handlers
+  // drop them, and it keeps the gate above closed until the process has
+  // actually said it is done (or the fallback in maybePoll has given up on
+  // ever hearing it). See onProcessExited for the reopening.
+  property bool awaitingKilledExit: false
+
+  // When the killed process was killed, in epoch seconds. Read by the
+  // fallback in maybePoll, so a process that never reports its exit cannot
+  // wedge the queue forever.
+  property double killedAt: 0
+
   // Per-request completion flags.
   //
   // curl's exit signal and its stdout completion race each other, and a
@@ -337,6 +329,106 @@ Item {
   property bool exitDone: false
   property int exitCode: 0
   property string streamText: ""
+
+  // What kind of request the machinery is currently serving.
+  //
+  // ""   nothing is queued.
+  // "provider" a provider poll is running.
+  // "update"   the once-a-day version check is running.
+  //
+  // The kind is what keeps the two apart. The update check goes through the
+  // *same* single Process and the same settle/timeout machinery as a provider
+  // poll -- that is the whole point: the plugin never opens more than one
+  // connection at a time -- but it must not write into the provider's payload
+  // map, and a provider poll must not be settled by the update check's
+  // signals. So the branch is explicit rather than inferred.
+  property string requestKind: ""
+
+  // -------------------------------------------------------------------------
+  // Update check
+  // -------------------------------------------------------------------------
+
+  // This plugin's own directory, taken from where this file lives rather than
+  // from an injected path, the same way Panel.qml resolves it. Qt.resolvedUrl
+  // is relative to this file, so it resolves to the plugin directory wherever
+  // the plugin is installed.
+  readonly property string pluginDir: decodeURIComponent(
+    String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/$/, ""))
+  readonly property string manifestPath: root.pluginDir + "/manifest.json"
+
+  // The plugin's own version, read from its manifest.
+  //
+  // The update check compares the newest published release against this, so
+  // it has to be the version that is actually installed rather than a
+  // hardcoded constant that drifts.
+  //
+  // blockLoading: the manifest is a few hundred bytes of local JSON, and the
+  // version has to be in before the first update check can compare anything
+  // against it. A blocked read costs one synchronous file open at startup --
+  // the same trade the stock shell services make for their own small state
+  // files -- and buys a localVersion that is never "unknown" by the time the
+  // check runs. maybeCheckForUpdate guards on it anyway, so a manifest that
+  // somehow fails to load still cannot cost the hint.
+  FileView {
+    id: manifestFile
+    path: root.manifestPath
+    watchChanges: false
+    blockLoading: true
+    printErrors: false
+  }
+  readonly property string localVersion: manifestFile.text()
+    ? (() => { try { var m = JSON.parse(manifestFile.text()); return (m && m.version) || "unknown"; } catch(_) { return "unknown"; } })()
+    : "unknown"
+
+  // True when a newer release than the installed one is known.
+  //
+  // The panel reads this to show the quiet hint in the footer. It is a claim
+  // about a version, so it is only ever set from a release payload that
+  // parsed and compared as newer -- never guessed.
+  property bool updateAvailable: false
+
+  // The newest known version, as "x.y.z". Empty when there is nothing to say.
+  property string latestVersion: ""
+
+  // The tag of the newest known release, exactly as the payload spelled it.
+  //
+  // The hint and its link are built from this rather than from the version:
+  // a tag is whatever the repository named the release, and not every tag
+  // carries a leading "v". Reconstructing "v" + version would render a tag
+  // the repository never had and link to a release page that does not exist,
+  // so the tag is stored as it came and used as it is. Cleared whenever the
+  // version is.
+  property string latestTag: ""
+
+  // When the last check finished, whether it succeeded or not.
+  //
+  // Stamped on failure as well as on success, so a failing check retries in a
+  // day rather than on every tick.
+  property double lastUpdateCheckAt: 0
+
+  // The request the update check makes.
+  //
+  // It is a request descriptor like a provider's, so it goes through the same
+  // command builder and the same settle path. The User-Agent is not optional
+  // here: the GitHub API rejects a request without one.
+  readonly property var updateRequest: ({
+    id: "update",
+    url: Version.RELEASES_URL,
+    userAgent: "omarchy-game-server-status",
+  })
+
+  // Whether the daily update check is wanted at all.
+  readonly property bool checkForUpdates: Settings.boolSetting(root.settings, "checkForUpdates", true)
+
+  // When the service came up, in epoch seconds.
+  //
+  // The update check waits for the first poll to have happened, or five
+  // seconds, whichever comes first: a check that ran during startup would
+  // compete with the first status poll for the one process.
+  property double startedAt: 0
+
+  // True once a provider poll has been started.
+  property bool hasPolledOnce: false
 
   // Which request the completion flags belong to.
   //
@@ -359,7 +451,7 @@ Item {
   property bool _initialized: false
 
   function watchedKey() {
-    return root.watchedGames().join(",")
+    return Settings.watchedKey(root.watchedGames())
   }
 
   // Replace one provider's state, immutably.
@@ -417,18 +509,7 @@ Item {
       if (state.lastGoodAt > bestGood) bestGood = state.lastGoodAt
     }
 
-    var verdict = ""
-    if (statuses.length > 0) {
-      var allGreen = true
-      var allRed = true
-      for (var s = 0; s < statuses.length; s++) {
-        if (statuses[s] !== "green") allGreen = false
-        if (statuses[s] !== "red") allRed = false
-      }
-      if (allGreen) verdict = "green"
-      else if (allRed) verdict = "red"
-      else verdict = "orange"
-    }
+    var verdict = Verdict.aggregateStatus(statuses)
 
     root.status = verdict
     root.onlineCount = anyResult ? online : -1
@@ -458,8 +539,7 @@ Item {
 
       var overdue = false
       if (watched[id] === true) {
-        overdue = state.lastGoodAt > 0
-          && now - state.lastGoodAt > root.intervalFor(id) * 1.5
+        overdue = Polling.isOverdue(state.lastGoodAt, now, root.intervalFor(id))
       }
 
       // An unwatched provider is never overdue: it is not being polled, so
@@ -486,15 +566,37 @@ Item {
     // forever, because an in-flight request blocks every poll that comes
     // after it.
     if (root.requestInFlight
-      && root.requestStartedAt > 0
-      && Date.now() / 1000 - root.requestStartedAt > root.pollTimeoutSeconds) {
+      && Polling.isTimedOut(root.requestStartedAt, Date.now() / 1000, root.pollTimeoutSeconds)) {
       root.requestTimedOut = true
       fetch.running = false
-      // The process was killed on purpose, so it is idle from here on: the
-      // gate must not wait for an exit that may never arrive.
-      root.processBusy = false
+      // The process was killed on purpose, but it is not idle yet: it still
+      // owes an exit signal, and whatever else it says from here on belongs
+      // to a request that is already settled. So the gate stays closed and
+      // the flag goes up -- onProcessExited reopens it when the exit lands,
+      // and the fallback below gives up on it after two seconds so a process
+      // that never exits cannot wedge the queue.
+      root.awaitingKilledExit = true
+      root.killedAt = Date.now() / 1000
       root.settleRequest(false)
       return
+    }
+
+    // The fallback for a killed process that never reports its exit. A kill
+    // lands in milliseconds, so by two seconds the signal is simply not
+    // coming. The gate is opened by hand -- the flag with it -- and the loop
+    // falls through, so the next due poll happens now rather than on the
+    // next tick. A chain already waiting behind the gate (an optional
+    // request that timed out) is left to resume by itself, exactly as the
+    // real exit would have left it.
+    //
+    // While the wait lasts the loop does nothing else: the one process is
+    // the one network budget, and starting a claim that cannot run yet
+    // would only have the watchdog age it.
+    if (root.awaitingKilledExit) {
+      if (Date.now() / 1000 - root.killedAt < 2) return
+      root.awaitingKilledExit = false
+      root.processBusy = false
+      if (root.activeRequests && root.activeRequests.length > 0) return
     }
 
     if (root.paused) {
@@ -508,6 +610,8 @@ Item {
     root.recomputeOverdue()
 
     // One request at a time: the next provider waits for this one to settle.
+    //
+    // The update check is a request too, so it waits behind the same gate.
     if (root.requestInFlight) return
 
     var now = Date.now() / 1000
@@ -522,13 +626,20 @@ Item {
       var state = states[provider.id]
       if (!state) continue
 
-      var lastPoll = state.lastPollAt
-      var due = lastPoll === 0 || now - lastPoll >= root.intervalFor(provider.id)
-      if (!due) continue
+      if (!Polling.isDue(state, now, root.intervalFor(provider.id), false)) continue
 
       root.beginProvider(provider, now)
       return
     }
+
+    // No provider is due. The version check is the only other thing this
+    // process can be asked to fetch, and it goes through the same queue: it is
+    // a request like any other, so it waits for the process to be free and it
+    // is bounded by the same watchdog.
+    //
+    // It is checked last on purpose. A status poll always wins over a version
+    // check, so the check can never delay the thing the user is waiting for.
+    root.maybeCheckForUpdate(now)
   }
 
   // Start polling a provider.
@@ -570,8 +681,127 @@ Item {
     // waiting just as long as one that is running, and the watchdog covers
     // both.
     root.requestStartedAt = now
+    root.requestKind = "provider"
+    // The version check waits for the first poll to have happened, so the
+    // first poll is never delayed by it.
+    root.hasPolledOnce = true
 
     root.startNextRequest()
+  }
+
+  // -------------------------------------------------------------------------
+  // The version check
+  // -------------------------------------------------------------------------
+
+  // Is the version check due?
+  //
+  // The rules, in order:
+  //   * it has to be wanted: the `checkForUpdates` setting, on by default.
+  //   * it has to be allowed to spend a request: not paused.
+  //   * it has to be ready: the service has polled a provider at least once,
+  //     or five seconds have passed since it came up.
+  //   * the installed version has to be knowable: a manifest that has not
+  //     been read yet gives "unknown", which no release is ever newer than,
+  //     and a check against it would silently suppress the hint for a day.
+  //   * it has to be time: a day since the last check (core/Version.mjs).
+  //
+  // The ready and knowable rules are what keep startup clean: a check that
+  // ran during startup would compete with the first status poll for the one
+  // process, and a check that ran against "unknown" would answer a question
+  // nobody asked. Neither stamps the clock, so a later tick asks again.
+  function maybeCheckForUpdate(now) {
+    if (!root.checkForUpdates) return false
+    if (root.paused) return false
+    if (!root.updateCheckReady(now)) return false
+    // Not ready, not failed: no clock is stamped here, so the next tick
+    // retries rather than waiting out the day. The manifest FileView blocks
+    // its load, so "not ready" is a short moment -- but a missing or
+    // unreadable manifest makes it permanent, which is honest too: a plugin
+    // that cannot say what it is cannot say what is newer.
+    if (!Version.localVersionReady(root.localVersion)) return false
+    if (!Version.shouldCheckUpdate(root.lastUpdateCheckAt, now)) return false
+
+    root.beginUpdateCheck(now)
+    return true
+  }
+
+  // Whether the service has settled enough to spend a request on a version
+  // check.
+  function updateCheckReady(now) {
+    if (root.hasPolledOnce) return true
+    if (root.startedAt <= 0) return false
+    return now - root.startedAt >= 5
+  }
+
+  // Start the version check.
+  //
+  // It claims the same single Process a provider poll claims, and it uses the
+  // same request bookkeeping, so the two can never overlap: the poll loop
+  // returns early while a request is in flight, and this is called from there.
+  function beginUpdateCheck(now) {
+    root.requestKind = "update"
+    root.activeProviderId = ""
+    root.activeProvider = null
+    root.activeRequests = [root.updateRequest]
+    root.activeRequestIndex = 0
+    root.activePayloads = ({})
+    root.requestSettled = false
+    root.requestInFlight = true
+    root.requestStartedAt = now
+
+    root.startNextRequest()
+  }
+
+  // The version check is over: the answer is in, or it is not.
+  //
+  // A failure is silent. There is no notification, no error, and nothing on
+  // screen changes: a version check is a convenience, and a convenience that
+  // complains is worse than no convenience at all.
+  //
+  // A failure is also not an answer. The last known hint, if there is one,
+  // stays exactly as it was: a hint that vanished because the network
+  // hiccuped would read as "no update", which is a claim nobody is in a
+  // position to make. Only a release that parsed is allowed to say so -- and
+  // only one that compared as *not newer* clears what an earlier check knew.
+  //
+  // The clock is stamped either way, so a failed check waits another day
+  // rather than being retried on every tick.
+  //
+  // The body is bounded by the request, not by the parser: --max-filesize
+  // (1 MiB, set where the curl command is built in startNextRequest) caps
+  // what the collector can be made to buffer, while the parser refuses no
+  // release for a long notes body -- real release notes run to many
+  // kilobytes -- it simply reads none of the body. The text is passed whole,
+  // because a GitHub release payload is several kilobytes of JSON and a
+  // truncated one would not parse at all.
+  function finishUpdateCheck(text) {
+    root.lastUpdateCheckAt = Date.now() / 1000
+
+    var release = null
+    if (text) {
+      try {
+        release = Version.parseLatestRelease(text)
+      } catch (e) {
+        release = null
+      }
+    }
+
+    // Nothing parsed: keep the last known hint and say nothing.
+    if (!release) return
+
+    // Only a release that is genuinely newer than the installed one counts.
+    // An equal version is not an update, and an unparseable one is not
+    // comparable at all. Both clear the hint, because that *is* an answer.
+    if (Version.isNewer(release.tag, root.localVersion)) {
+      root.latestVersion = release.version
+      root.latestTag = release.tag
+      root.updateAvailable = true
+      return
+    }
+
+    root.updateAvailable = false
+    root.latestVersion = ""
+    root.latestTag = ""
   }
 
   // Build the curl command for a request and run it.
@@ -604,6 +834,17 @@ Item {
         command.push(String(request.headers[h]))
       }
     }
+
+    // A User-Agent, for the endpoints that require one.
+    //
+    // The GitHub API rejects a request that does not carry one, so the
+    // version check names the plugin. The provider endpoints do not ask for
+    // it and do not get it.
+    if (request.userAgent) {
+      command.push("-A")
+      command.push(String(request.userAgent))
+    }
+
     command.push(request.url)
 
     root.fetchCommand = command
@@ -640,6 +881,17 @@ Item {
     var request = root.activeRequests[root.activeRequestIndex]
     if (!request) {
       root.finalizeProvider()
+      return
+    }
+
+    // The version check is not a provider poll, so it does not go through the
+    // provider's payload map at all: its body goes to the release parser,
+    // and its failure is silent rather than a failed provider.
+    if (root.requestKind === "update") {
+      root.finishUpdateCheck(ok && !root.requestTimedOut ? root.streamText : "")
+      root.clearActive()
+      // Continue with the next due provider without waiting for the next tick.
+      Qt.callLater(root.maybePoll)
       return
     }
 
@@ -728,13 +980,18 @@ Item {
     var previousStatus = state.beforeStatus
     var wasEverReported = state.everReported
 
+    // The state a provider takes on when a poll succeeds
+    // (core/Polling.mjs, succeededState): the failure counter is reset, the
+    // provider is no longer failed or overdue, a reading has landed, and the
+    // clock is stamped.
+    var landed = Polling.succeededState(state, result, Date.now() / 1000)
     root.updateState(provider.id, {
-      result: result,
-      failures: 0,
-      failed: false,
-      overdue: false,
-      hasReading: true,
-      lastGoodAt: Date.now() / 1000,
+      result: landed.result,
+      failures: landed.failures,
+      failed: landed.failed,
+      overdue: landed.overdue,
+      hasReading: landed.hasReading,
+      lastGoodAt: landed.lastGoodAt,
     })
 
     // The notifications are decided from the snapshot taken before the poll
@@ -749,10 +1006,11 @@ Item {
     // not polled at all, so a reading of it can only be a leftover -- and an
     // announcement about a game nobody is watching is noise, not information.
     var watched = root.isWatched(provider.id)
-    if (watched && wasEverReported && previousStatus === "green" && result.status !== "green") {
+    if (watched && wasEverReported
+      && Polling.isOutageAnnouncement(previousStatus, result.status)) {
       if (root.notifyOutageEnabled()) root.announceOutage(provider, result)
-    } else if (watched && wasEverReported && previousStatus !== "" && previousStatus !== "green"
-      && result.status === "green") {
+    } else if (watched && wasEverReported
+      && Polling.isRecoveryAnnouncement(previousStatus, result.status)) {
       if (root.notifyRecoveryEnabled()) root.announceRecovery(provider, result)
     }
 
@@ -784,11 +1042,13 @@ Item {
       var state = root.stateFor(provider.id) || root.blankState(provider.id)
       // The last reading and its timestamp are kept: the bar shows the last
       // known status rather than nothing, and the failure flag is what tells
-      // the UI that it is no longer fresh.
+      // the UI that it is no longer fresh
+      // (core/Polling.mjs, failedState).
+      var failed = Polling.failedState(state)
       root.updateState(provider.id, {
-        failures: state.failures + 1,
-        failed: true,
-        overdue: false,
+        failures: failed.failures,
+        failed: failed.failed,
+        overdue: failed.overdue,
       })
     }
 
@@ -809,6 +1069,9 @@ Item {
     root.streamDone = false
     root.exitDone = false
     root.requestStartedAt = 0
+    // The queue is empty again, so nothing is being served: the next request
+    // may be a provider poll or the version check.
+    root.requestKind = ""
   }
 
   // Clear the overdue flags of the watched providers. Used while paused.
@@ -841,13 +1104,11 @@ Item {
   //
   // A row with no hint falls back to its state, which is what the service
   // said about it.
+  //
+  // The wording lives in core/Verdict.mjs, so the panel, the bar tooltip and
+  // the notification all say the same thing.
   function problemStateText(state, hint) {
-    if (hint === "scheduled") return "likely scheduled maintenance"
-    if (hint === "unscheduled") return "potentially unscheduled outage"
-    if (state === "offline") return "offline"
-    if (state === "issues") return "ongoing issues"
-    if (state === "maintenance") return "maintenance"
-    return "unknown"
+    return Verdict.problemStateText(state, hint)
   }
 
   // The body of an outage notification.
@@ -856,20 +1117,13 @@ Item {
   // without sending anything: it is the one part of the service that talks to
   // the user in prose.
   function outageBodyFor(result) {
-    var body = result.onlineCount + " of " + result.totalCount + " servers online"
-    var problems = result.problems || []
-    if (problems.length === 1) {
-      body += " - " + problems[0].label + " " + root.problemStateText(problems[0].state, problems[0].hint)
-    } else if (problems.length > 1) {
-      body += " - " + problems.length + " problems"
-    }
-    return body
+    return Verdict.outageBodyFor(result)
   }
 
   // The body of a recovery notification. The wording is the 1.4.x one, so the
   // message a user already knows is unchanged.
   function recoveryBodyFor(result) {
-    return "All " + result.totalCount + " servers are back online."
+    return Verdict.recoveryBodyFor(result)
   }
 
   function announceOutage(provider, result) {
@@ -1016,7 +1270,12 @@ Item {
   // a request that was already settled (by the watchdog, or by an earlier
   // request) is dropped rather than allowed to overwrite the state of the
   // current one.
+  //
+  // A stream from a process the watchdog killed is dropped outright: it
+  // belongs to a request that was settled by hand, and the settle flags were
+  // reset the moment the next request was prepared.
   function onStreamFinished(text) {
+    if (root.awaitingKilledExit) return
     if (root.requestSettled) return
     if (!root.requestInFlight) return
     root.streamText = text
@@ -1026,6 +1285,26 @@ Item {
 
   // The process exited.
   function onProcessExited(exitCode) {
+    // The exit of a process the watchdog killed arrives after the request it
+    // belonged to was settled by hand, so it carries no answer -- but it
+    // does carry the one thing the queue may be waiting on: the process is
+    // genuinely idle now. The gate is opened and the flag comes down.
+    //
+    // What resumes next depends on what is queued behind the gate. A
+    // provider whose *optional* request was the one that timed out has
+    // already advanced to its next request and is waiting for exactly this
+    // moment -- its own queued start resumes it, and stepping on that with a
+    // poll for a different provider would drop the rest of its chain. With
+    // nothing waiting, the loop itself is resumed, through the event loop
+    // rather than called straight so this handler cannot re-enter it.
+    if (root.awaitingKilledExit) {
+      root.awaitingKilledExit = false
+      root.processBusy = false
+      if (root.activeRequests && root.activeRequests.length > 0) return
+      Qt.callLater(root.maybePoll)
+      return
+    }
+
     // The process is idle now: whatever else happens, the next request may
     // start.
     root.processBusy = false
@@ -1064,7 +1343,7 @@ Item {
   // interval is enforced by maybePoll(), which re-arms on each tick.
   Timer {
     id: pollTimer
-    interval: 2000
+    interval: Polling.POLL_TICK_MS
     repeat: true
     running: true
     triggeredOnStart: true
@@ -1075,6 +1354,10 @@ Item {
     root.initProviderStates()
     root._watchedKey = root.watchedKey()
     root._initialized = true
+    // The clock the version check measures its five-second grace period
+    // from. Stamped here so the grace period starts when the service is up,
+    // not when it was constructed.
+    root.startedAt = Date.now() / 1000
     root.recomputeAggregate()
     // The first poll starts promptly rather than waiting for the next tick.
     Qt.callLater(root.maybePoll)

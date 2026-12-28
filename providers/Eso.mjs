@@ -9,7 +9,7 @@
 // never in place of it, so changing what a row *shows* never changes what an
 // existing setting *means*.
 
-import { MAX_ROWS, MAX_BODY_CHARS, plain, safeMessage, finalize } from "./Normalize.mjs";
+import { MAX_ROWS, MAX_BODY_CHARS, PROVIDER_API_VERSION, plain, safeMessage, finalize } from "./Normalize.mjs";
 
 // Regions with a fixed position in the list. Anything else sorts after the
 // test server rather than being dropped: a console the site adds later should
@@ -195,6 +195,8 @@ export var esoProvider = {
   shortName: "ESO",
   siteUrl: "https://esoserverstatus.net/",
   icon: "",
+  // The provider API version this provider was written against.
+  apiVersion: PROVIDER_API_VERSION,
   requests: [
     {
       id: "refresh",

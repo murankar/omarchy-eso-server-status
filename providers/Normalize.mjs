@@ -11,6 +11,22 @@
 export const MAX_ROWS = 256;
 export const MAX_BODY_CHARS = 65536;
 
+// The provider API version.
+//
+// A provider declares the version it was written against. The registry only
+// admits providers whose version matches this one, so a provider built for an
+// older or newer contract is skipped rather than fed to a UI that expects a
+// different shape. It is a number, not a string, so a provider cannot smuggle
+// "2" past a comparison that means "the version 2 contract".
+export const PROVIDER_API_VERSION = 2;
+
+// The largest number of per-group summaries a result may carry.
+//
+// A group is a heading with a count under it. There is no reason for a fleet
+// to have more than a handful of headings, so the list is capped: a hostile
+// endpoint cannot make the UI build a hundred thousand headings.
+export const MAX_GROUPS = 64;
+
 // Anything outside this set is dropped from a *displayed* name.
 //
 // A name is remote data and the panel renders it with Text.PlainText
@@ -105,6 +121,55 @@ export function worseState(a, b) {
   return right > left ? computeState(b) : computeState(a);
 }
 
+// A whole number, or nothing.
+//
+// A count that is not a whole number is not a count: 1.5 worlds, or "3"
+// worlds, are both nonsense that would make the summary lie. The check is
+// strict on purpose -- a numeric string is not a number here, because the
+// numbers come from a remote payload.
+function wholeNumber(value) {
+  if (typeof value !== "number") return null;
+  if (!isFinite(value)) return null;
+  if (Math.floor(value) !== value) return null;
+  return value;
+}
+
+// Clean the optional per-group summary of a result.
+//
+// A group says "these many servers, this many of them up", under a heading.
+// The shape is small on purpose: a plain-text key and label, and two whole
+// counts where the first is never more than the second.
+//
+// A malformed group is dropped rather than repaired: a group whose numbers do
+// not add up is a claim that cannot be trusted, and the honest thing to do
+// with it is leave it out. The list is capped at MAX_GROUPS for the same
+// reason the row list is capped.
+export function finalizeGroups(raw) {
+  var groups = [];
+  if (!raw || typeof raw.length !== "number") return groups;
+
+  for (var i = 0; i < raw.length && groups.length < MAX_GROUPS; i++) {
+    var entry = raw[i];
+    if (!entry || typeof entry !== "object") continue;
+
+    var total = wholeNumber(entry.total);
+    if (total === null || total < 0) continue;
+
+    var online = wholeNumber(entry.online);
+    if (online === null || online < 0) continue;
+
+    // More online than in total is not a rounding error, it is a lie.
+    if (online > total) continue;
+
+    var key = plain(entry.key);
+    var label = plain(entry.label);
+
+    groups.push({ key: key, label: label, online: online, total: total });
+  }
+
+  return groups;
+}
+
 // Turn raw provider input into the normalized result the QML layer consumes.
 //
 // Returns null when the input cannot be believed at all (a bad count, an
@@ -170,6 +235,13 @@ export function finalize(options) {
 
   var message = safeMessage(opts.message);
 
+  // The optional per-group summary.
+  //
+  // It is always present as a list, empty when the provider has no groups to
+  // report: a consumer can read `result.groups` without first checking
+  // whether the field exists at all.
+  var groups = finalizeGroups(opts.groups);
+
   // The verdict.
   //
   // green: everything is up.
@@ -198,6 +270,7 @@ export function finalize(options) {
     onlineCount: onlineCount,
     totalCount: totalCount,
     problems: problems,
+    groups: groups,
     message: message,
   };
 }

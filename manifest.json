@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "murankar.eso-server-status",
   "name": "Game Server Status",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "Matthias Urankar",
   "description": "Server status monitor for Elder Scrolls Online, Final Fantasy XIV and World of Warcraft, with shared outage-aware polling",
   "kinds": [
@@ -28,6 +28,7 @@
       "colorizeIcon": true,
       "hideGamesTabWhenSingle": false,
       "detail": false,
+      "checkForUpdates": true,
       "watchedGames": ["eso"]
     },
     "schema": [
@@ -70,6 +71,11 @@
         "key": "detail",
         "type": "boolean",
         "label": "Append online count to tooltip"
+      },
+      {
+        "key": "checkForUpdates",
+        "type": "boolean",
+        "label": "Check GitHub once a day for a newer version"
       }
     ]
   },
